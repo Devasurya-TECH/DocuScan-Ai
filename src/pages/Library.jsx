@@ -69,12 +69,12 @@ export default function Library() {
     <div>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">Your documents</h1>
+          <h1 className="text-2xl font-bold sm:text-3xl">Your documents</h1>
           <Summary stats={stats} />
         </div>
       </div>
 
-      <div className="mt-8 flex flex-col gap-3 sm:flex-row">
+      <div className="mt-6 flex flex-col gap-3 sm:mt-8 sm:flex-row">
         <label className="relative flex-1">
           <span className="sr-only">Search documents</span>
           <Search size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-muted" />
@@ -91,9 +91,9 @@ export default function Library() {
         </label>
       </div>
 
-      {error && <p role="alert" className="mt-4 rounded-lg bg-bad/10 px-4 py-3 text-sm text-bad">{error}</p>}
+      {error && <p role="alert" className="mt-4 rounded-sm border border-red/40 bg-red/10 px-4 py-3 text-sm text-red">{error}</p>}
 
-      <div className="panel mt-4 overflow-hidden">
+      <div className="sheet mt-4 overflow-hidden">
         {loading && !documents.length ? (
           <div className="grid h-48 place-items-center"><Loader2 className="animate-spin text-muted" aria-label="Loading documents" /></div>
         ) : !documents.length ? (
@@ -105,28 +105,32 @@ export default function Library() {
             {!filtering && <Link to="/scan" className="btn-primary mt-6">New scan</Link>}
           </div>
         ) : (
-          <ul className="divide-y divide-rule">
+          <ul className="divide-y divide-line">
             {documents.map((doc) => (
-              <li key={doc.id} className="group relative flex items-center gap-4 px-4 py-3.5 hover:bg-paper sm:px-5">
-                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-ink-faint text-ink" aria-hidden="true">
+              <li key={doc.id} className="group relative flex items-start gap-3 px-4 py-4 transition-colors hover:bg-surface-2/60 sm:items-center sm:gap-4 sm:px-5">
+                <span className="mt-0.5 grid h-10 w-10 shrink-0 place-items-center rounded-sm border border-line bg-surface-2 text-accent sm:mt-0" aria-hidden="true">
                   {doc.file_type === 'pdf' ? <FileText size={18} /> : <ImageIcon size={18} />}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <Link to={`/documents/${doc.id}`} className="font-semibold after:absolute after:inset-0 after:content-['']">
-                    {doc.title}
-                  </Link>
-                  <p className="truncate text-sm text-muted">{doc.status === 'failed' ? 'Could not be read. Open it to try again.' : doc.text_preview || 'No text found yet.'}</p>
+                  <div className="flex items-center gap-2">
+                    <Link to={`/documents/${doc.id}`} className="truncate font-semibold after:absolute after:inset-0 after:content-['']">{doc.title}</Link>
+                    <span className="sm:hidden"><StatusPill status={doc.status} /></span>
+                  </div>
+                  <p className="mt-0.5 line-clamp-2 text-sm text-muted sm:truncate">{doc.status === 'failed' ? 'Could not be read. Open it to try again.' : doc.text_preview || 'No text found yet.'}</p>
+                  <p className="annotation mt-1.5 sm:hidden">
+                    {[doc.status === 'completed' && (TYPE_LABELS[doc.document_type] || 'Document'), doc.status === 'completed' && percent(doc.average_confidence), formatDate(doc.created_at)].filter(Boolean).join('   ')}
+                  </p>
                 </div>
                 <div className="hidden w-28 text-sm text-muted md:block">
-                  {doc.status === 'completed' ? `${TYPE_LABELS[doc.document_type] || 'Document'}${doc.page_count > 1 ? `, ${doc.page_count} pages` : ''}` : ''}
+                  {doc.status === 'completed' ? `${TYPE_LABELS[doc.document_type] || 'Document'}${doc.page_count > 1 ? `, ${doc.page_count} pp` : ''}` : ''}
                 </div>
-                <div className="hidden w-16 text-right text-sm tabular-nums text-muted lg:block" title="Average OCR confidence">
+                <div className="hidden w-14 text-right font-mono text-xs tabular-nums text-muted lg:block" title="Average OCR confidence">
                   {doc.status === 'completed' ? percent(doc.average_confidence) : ''}
                 </div>
                 <div className="hidden w-32 text-right text-sm text-muted sm:block">{formatDate(doc.created_at)}</div>
-                <div className="w-20 text-right"><StatusPill status={doc.status} /></div>
+                <div className="hidden w-20 text-right sm:block"><StatusPill status={doc.status} /></div>
                 <button type="button" onClick={() => remove(doc)} aria-label={`Delete ${doc.title}`}
-                  className="relative z-10 rounded-md p-2 text-muted opacity-60 hover:bg-bad/10 hover:text-bad group-hover:opacity-100 focus:opacity-100">
+                  className="relative z-10 grid h-10 w-10 shrink-0 place-items-center rounded text-muted hover:bg-red/10 hover:text-red sm:opacity-60 sm:group-hover:opacity-100 sm:focus:opacity-100">
                   <Trash2 size={16} />
                 </button>
               </li>

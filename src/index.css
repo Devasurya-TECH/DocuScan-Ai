@@ -1,4 +1,4 @@
-@import '@fontsource-variable/schibsted-grotesk';
+@import '@fontsource-variable/archivo/standard.css';
 @import '@fontsource/ibm-plex-mono/400.css';
 @import '@fontsource/ibm-plex-mono/500.css';
 
@@ -6,45 +6,119 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ---------------------------------------------------------------------------
+   Theme tokens. Light = drafting paper, dark = blueprint.
+   Colours are "r g b" triplets so Tailwind can apply opacity (bg-accent/20).
+--------------------------------------------------------------------------- */
+:root {
+  --bg: 244 246 250;
+  --surface: 255 255 255;
+  --surface-2: 236 241 250;
+  --line: 201 213 238;
+  --line-strong: 130 157 211;
+  --ink: 14 26 51;
+  --muted: 82 95 122;
+  --accent: 47 91 216;
+  --accent-ink: 255 255 255;
+  --red: 194 65 12;
+  --ok: 21 128 61;
+  --grid-minor: rgb(47 91 216 / 0.06);
+  --grid-major: rgb(47 91 216 / 0.12);
+  color-scheme: light;
+}
+
+.dark {
+  --bg: 9 30 69;
+  --surface: 13 40 88;
+  --surface-2: 18 50 106;
+  --line: 43 84 156;
+  --line-strong: 104 145 214;
+  --ink: 238 244 255;
+  --muted: 169 190 230;
+  --accent: 141 180 255;
+  --accent-ink: 9 30 69;
+  --red: 255 140 105;
+  --ok: 110 231 160;
+  --grid-minor: rgb(141 180 255 / 0.07);
+  --grid-major: rgb(141 180 255 / 0.14);
+  color-scheme: dark;
+}
+
 @layer base {
-  html { @apply bg-paper text-ink antialiased; font-feature-settings: 'ss01'; }
-  body { @apply min-w-[320px] font-sans; }
-  ::selection { background: #FFE14D; color: #14213D; }
-  :focus-visible { outline: 2px solid #14213D; outline-offset: 2px; box-shadow: 0 0 0 5px #FFE14D; border-radius: 6px; }
+  html {
+    @apply bg-bg text-ink antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply min-w-[320px] font-sans;
+    /* The drafting grid: 16 px minor squares, 80 px major squares. */
+    background-image:
+      linear-gradient(var(--grid-major) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-major) 1px, transparent 1px),
+      linear-gradient(var(--grid-minor) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-minor) 1px, transparent 1px);
+    background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px;
+    background-position: -1px -1px;
+    background-attachment: fixed;
+  }
+  h1, h2, h3 { font-stretch: 112%; letter-spacing: -0.02em; }
+  ::selection { background: rgb(var(--accent) / 0.25); }
+  :focus-visible { outline: 2px solid rgb(var(--accent)); outline-offset: 2px; border-radius: 4px; }
   input, textarea, select, button { font: inherit; color: inherit; }
 }
 
 @layer components {
-  .btn { @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50; }
-  .btn-primary { @apply btn bg-ink text-white hover:bg-ink-soft; }
-  .btn-secondary { @apply btn border border-rule bg-white text-ink hover:border-ink/40; }
-  .btn-quiet { @apply btn px-3 text-muted hover:bg-ink-faint hover:text-ink; }
-  .field { @apply w-full rounded-lg border border-rule bg-white px-3.5 py-2.5 text-base text-ink placeholder:text-muted/70 focus:border-ink focus:outline-none; }
-  .panel { @apply rounded-xl border border-rule bg-white; }
+  .btn { @apply inline-flex min-h-[42px] items-center justify-center gap-2 rounded px-4 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-accent text-accent-ink hover:bg-accent/85; }
+  .btn-secondary { @apply btn border border-line bg-surface text-ink hover:border-line-strong; }
+  .btn-quiet { @apply btn px-3 text-muted hover:bg-surface-2 hover:text-ink; }
+  .field { @apply min-h-[44px] w-full rounded border border-line bg-surface px-3.5 py-2 text-base text-ink placeholder:text-muted/70 focus:border-accent focus:outline-none; }
   .label { @apply text-sm font-medium text-muted; }
+  .annotation { @apply font-mono text-xs text-muted; }
+
+  /* A drawing sheet: bordered panel with registration crop marks in each corner. */
+  .sheet {
+    --mark: rgb(var(--line-strong));
+    @apply relative rounded-sm border border-line;
+    background:
+      linear-gradient(var(--mark), var(--mark)) top 6px left 6px / 12px 1px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) top 6px left 6px / 1px 12px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) top 6px right 6px / 12px 1px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) top 6px right 6px / 1px 12px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) bottom 6px left 6px / 12px 1px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) bottom 6px left 6px / 1px 12px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) bottom 6px right 6px / 12px 1px no-repeat,
+      linear-gradient(var(--mark), var(--mark)) bottom 6px right 6px / 1px 12px no-repeat,
+      rgb(var(--surface));
+  }
+  .panel { @apply rounded-sm border border-line bg-surface; }
+
+  /* Low-confidence word: a redline revision mark. */
+  .redline { @apply rounded-[2px] border border-red bg-red/15; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-}
-
-/* Landing demo: one scanner pass, then the OCR boxes appear. */
-.demo-scan::after {
+/* Landing demo: the dimension lines draw in, then a scan pass reveals the OCR boxes. */
+.draw-in { stroke-dasharray: 400; stroke-dashoffset: 400; animation: draw 1s ease-out 0.2s forwards; }
+.scan-pass::after {
   content: '';
   position: absolute;
-  left: -6%;
-  right: -6%;
-  height: 3px;
+  inset-inline: 0;
   top: 0;
-  background: #FFE14D;
-  box-shadow: 0 0 22px 8px rgba(255, 225, 77, 0.55);
+  height: 2px;
+  background: rgb(var(--accent));
+  box-shadow: 0 0 18px 6px rgb(var(--accent) / 0.45);
   opacity: 0;
-  animation: scan-pass 1.6s ease-in-out 0.3s both;
+  animation: scan 1.5s ease-in-out 0.9s both;
 }
-.demo-scan span { animation: boxes-in 0.5s ease-out 1.7s both; }
-@keyframes scan-pass {
-  0% { top: 0; opacity: 1; }
-  88% { opacity: 1; }
-  100% { top: 100%; opacity: 0; }
+.scan-pass .ocr-box { animation: appear 0.4s ease-out 2.2s both; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes scan { 0% { top: 0; opacity: 1; } 90% { opacity: 1; } 100% { top: 100%; opacity: 0; } }
+@keyframes appear { from { opacity: 0; } to { opacity: 1; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0ms !important; transition-duration: 0.01ms !important; }
+  .draw-in { stroke-dashoffset: 0; }
 }
-@keyframes boxes-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* Leave room for the phone's home indicator under the bottom tab bar. */
+.pb-safe { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); }

@@ -1,35 +1,37 @@
 /** @type {import('tailwindcss').Config} */
+const token = (name) => `rgb(var(--${name}) / <alpha-value>)`
+
 export default {
+  darkMode: 'class',
   content: ['./index.html', './src/**/*.{js,jsx}'],
   theme: {
     extend: {
       colors: {
-        ink: { DEFAULT: '#14213D', soft: '#2A3A5E', faint: '#E8ECF3' },
-        paper: '#F5F6F8',
-        rule: '#D9DEE6',
-        muted: '#5B6577',
-        marker: { DEFAULT: '#FFE14D', deep: '#E9C400', wash: '#FFF6C2' },
-        ok: '#15803D',
-        warn: '#B45309',
-        bad: '#B42318',
+        bg: token('bg'),
+        surface: { DEFAULT: token('surface'), 2: token('surface-2') },
+        line: { DEFAULT: token('line'), strong: token('line-strong') },
+        ink: token('ink'),
+        muted: token('muted'),
+        accent: { DEFAULT: token('accent'), ink: token('accent-ink') },
+        red: token('red'),
+        ok: token('ok'),
       },
       fontFamily: {
-        sans: ['"Schibsted Grotesk Variable"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+        sans: ['"Archivo Variable"', 'ui-sans-serif', 'system-ui', 'sans-serif'],
         mono: ['"IBM Plex Mono"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
       fontSize: {
-        // modular scale (1.25) for a calm hierarchy
         xs: ['0.8rem', { lineHeight: '1.15rem' }],
         sm: ['0.9rem', { lineHeight: '1.35rem' }],
         base: ['1rem', { lineHeight: '1.6rem' }],
-        lg: ['1.25rem', { lineHeight: '1.8rem' }],
-        xl: ['1.563rem', { lineHeight: '2.1rem' }],
-        '2xl': ['1.953rem', { lineHeight: '2.4rem' }],
-        '3xl': ['2.441rem', { lineHeight: '2.8rem' }],
-        '4xl': ['3.052rem', { lineHeight: '3.3rem' }],
-        '5xl': ['3.815rem', { lineHeight: '3.95rem' }],
+        lg: ['1.2rem', { lineHeight: '1.75rem' }],
+        xl: ['1.5rem', { lineHeight: '2rem' }],
+        '2xl': ['1.85rem', { lineHeight: '2.3rem' }],
+        '3xl': ['2.3rem', { lineHeight: '2.6rem' }],
+        '4xl': ['2.9rem', { lineHeight: '3.1rem' }],
+        '5xl': ['3.6rem', { lineHeight: '3.7rem' }],
       },
-      maxWidth: { prose: '68ch' },
+      maxWidth: { prose: '66ch' },
     },
   },
   plugins: [],

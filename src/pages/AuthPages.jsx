@@ -2,19 +2,20 @@ import { Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import Logo from '../components/Logo'
+import ThemeToggle from '../components/ThemeToggle'
 import { errorMessage } from '../lib/api'
 import { useAuth } from '../lib/auth'
 
 function AuthLayout({ title, intro, children, footer }) {
   return (
     <div className="flex min-h-screen flex-col">
-      <header className="mx-auto flex h-16 w-full max-w-6xl items-center px-5 sm:px-8"><Logo /></header>
-      <main className="flex flex-1 items-start justify-center px-5 pb-16 pt-8 sm:pt-16">
-        <div className="w-full max-w-sm">
-          <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
+      <header className="mx-auto flex h-16 w-full max-w-6xl items-center justify-between px-4 sm:px-8"><Logo /><ThemeToggle /></header>
+      <main className="flex flex-1 items-start justify-center px-4 pb-16 pt-6 sm:pt-14">
+        <div className="sheet w-full max-w-md p-6 sm:p-9">
+          <h1 className="text-2xl font-bold">{title}</h1>
           {intro && <p className="mt-2 text-muted">{intro}</p>}
-          <div className="mt-8">{children}</div>
-          <div className="mt-8 border-t border-rule pt-6 text-sm text-muted">{footer}</div>
+          <div className="mt-7">{children}</div>
+          <div className="mt-7 border-t border-line pt-5 text-sm text-muted">{footer}</div>
         </div>
       </main>
     </div>
@@ -56,12 +57,12 @@ export function SignIn() {
   }
 
   return (
-    <AuthLayout title="Sign in" footer={<>No account yet? <Link to="/signup" className="font-semibold text-ink underline underline-offset-2">Create one</Link> or <Link to="/" className="font-semibold text-ink underline underline-offset-2">try it as a guest</Link>.</>}>
+    <AuthLayout title="Sign in" footer={<>No account yet? <Link to="/signup" className="font-semibold text-accent underline decoration-accent/40 underline-offset-4">Create one</Link> or <Link to="/" className="font-semibold text-accent underline decoration-accent/40 underline-offset-4">try it as a guest</Link>.</>}>
       <form onSubmit={submit} className="space-y-4">
         <Field label="Username" autoComplete="username" required value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
         <Field label="Password" type="password" autoComplete="current-password" required value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />
-        {error && <p role="alert" className="text-sm font-medium text-bad">{error}</p>}
-        <button type="submit" className="btn-primary w-full py-3" disabled={busy}>
+        {error && <p role="alert" className="text-sm font-medium text-red">{error}</p>}
+        <button type="submit" className="btn-primary min-h-[48px] w-full" disabled={busy}>
           {busy && <Loader2 size={16} className="animate-spin" />}Sign in
         </button>
       </form>
@@ -95,15 +96,15 @@ export function SignUp() {
     <AuthLayout
       title={isGuest ? 'Keep your documents' : 'Create an account'}
       intro={isGuest ? 'Your guest documents move into this account, so nothing is lost.' : 'Accounts keep your documents until you delete them.'}
-      footer={<>Already have an account? <Link to="/signin" className="font-semibold text-ink underline underline-offset-2">Sign in</Link>.</>}
+      footer={<>Already have an account? <Link to="/signin" className="font-semibold text-accent underline decoration-accent/40 underline-offset-4">Sign in</Link>.</>}
     >
       <form onSubmit={submit} className="space-y-4">
         <Field label="Username" autoComplete="username" required minLength={3} value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} />
         <Field label="Email (optional)" type="email" autoComplete="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
         <Field label="Password" type="password" autoComplete="new-password" required minLength={8} hint="At least 8 characters, not only numbers."
           value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} />
-        {error && <p role="alert" className="text-sm font-medium text-bad">{error}</p>}
-        <button type="submit" className="btn-primary w-full py-3" disabled={busy}>
+        {error && <p role="alert" className="text-sm font-medium text-red">{error}</p>}
+        <button type="submit" className="btn-primary min-h-[48px] w-full" disabled={busy}>
           {busy && <Loader2 size={16} className="animate-spin" />}{isGuest ? 'Save my account' : 'Create account'}
         </button>
       </form>

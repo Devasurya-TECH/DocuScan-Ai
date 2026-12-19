@@ -66,12 +66,12 @@ export default function NewScan() {
 
   return (
     <div className="mx-auto max-w-5xl">
-      <h1 className="text-3xl font-bold tracking-tight">New scan</h1>
+      <h1 className="text-2xl font-bold sm:text-3xl">New scan</h1>
       <p className="mt-2 max-w-prose text-muted">
         Upload a photo or scan of a receipt, invoice, letter or printed page. PDFs are read page by page, up to {config.max_pdf_pages} pages.
       </p>
 
-      <div className="mt-8 grid gap-8 lg:grid-cols-[1.4fr_1fr]">
+      <div className="mt-6 grid gap-8 sm:mt-8 lg:grid-cols-[1.4fr_1fr]">
         <div>
           <Dropzone file={file} onFile={choose} maxMb={config.max_upload_mb} disabled={busy} />
           {!file && (
@@ -79,7 +79,7 @@ export default function NewScan() {
               <span className="text-muted">No document handy? Try a sample:</span>
               <span className="ml-1 inline-flex flex-wrap gap-x-3">
                 {SAMPLES.map((sample) => (
-                  <button key={sample.file} type="button" className="font-semibold underline decoration-rule decoration-2 underline-offset-4 hover:decoration-ink" onClick={() => pickSample(sample)}>
+                  <button key={sample.file} type="button" className="min-h-[36px] font-semibold text-accent underline decoration-accent/40 underline-offset-4 hover:decoration-accent" onClick={() => pickSample(sample)}>
                     {sample.label}
                   </button>
                 ))}
@@ -90,7 +90,7 @@ export default function NewScan() {
 
         <div className="space-y-6">
           {busy ? (
-            <div className="panel p-5">
+            <div className="sheet p-6">
               <p className="mb-4 font-semibold">Reading {file?.name}</p>
               <ProgressSteps stage={stage} uploading={phase === 'uploading'} uploadPercent={uploadPercent} />
               <p className="mt-5 text-sm text-muted">Most pages take a second or two. The first request after a quiet spell can take longer while the server wakes up.</p>
@@ -107,7 +107,7 @@ export default function NewScan() {
                 </ul>
               </div>
               {error && (
-                <div role="alert" className="flex gap-2 rounded-lg bg-bad/10 px-4 py-3 text-sm text-bad">
+                <div role="alert" className="flex gap-2 rounded-sm border border-red/40 bg-red/10 px-4 py-3 text-sm text-red">
                   <AlertCircle size={16} className="mt-0.5 shrink-0" />
                   <div>
                     <p>{error}</p>
@@ -115,7 +115,7 @@ export default function NewScan() {
                   </div>
                 </div>
               )}
-              <button type="button" className="btn-primary w-full py-3 text-base" onClick={start} disabled={!file || busy}>
+              <button type="button" className="btn-primary min-h-[50px] w-full text-base" onClick={start} disabled={!file || busy}>
                 {busy && <Loader2 size={18} className="animate-spin" />}Extract text
               </button>
             </>

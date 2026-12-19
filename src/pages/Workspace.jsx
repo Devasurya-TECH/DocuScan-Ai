@@ -4,6 +4,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import LanguagePicker from '../components/LanguagePicker'
+import Dimensioned from '../components/Dimensioned'
 import OcrOverlay, { REVIEW_THRESHOLD } from '../components/OcrOverlay'
 import ProgressSteps from '../components/ProgressSteps'
 import StatusPill from '../components/StatusPill'
@@ -60,7 +61,7 @@ function Menu({ label, icon, children, align = 'right', buttonClass = 'btn-secon
         {icon}{label}{label && <ChevronDown size={15} />}
       </button>
       {open && (
-        <div role="menu" className={`absolute z-20 mt-2 w-72 rounded-xl border border-rule bg-white p-1.5 shadow-lg ${align === 'right' ? 'right-0' : 'left-0'}`}
+        <div role="menu" className={`absolute z-20 mt-2 w-72 rounded-sm border border-line bg-surface p-1.5 shadow-xl shadow-black/10 ${align === 'right' ? 'right-0' : 'left-0'}`}
           onClick={() => setOpen(false)}>
           {children}
         </div>
@@ -72,7 +73,7 @@ function Menu({ label, icon, children, align = 'right', buttonClass = 'btn-secon
 function MenuItem({ onClick, title, note, danger, disabled }) {
   return (
     <button type="button" role="menuitem" onClick={onClick} disabled={disabled}
-      className={`block w-full rounded-lg px-3 py-2 text-left hover:bg-paper disabled:opacity-50 ${danger ? 'text-bad' : ''}`}>
+      className={`block w-full rounded-sm px-3 py-2.5 text-left hover:bg-surface-2 disabled:opacity-50 ${danger ? 'text-red' : ''}`}>
       <span className="block text-sm font-semibold">{title}</span>
       {note && <span className="block text-xs text-muted">{note}</span>}
     </button>
@@ -90,12 +91,12 @@ function Title({ doc, onRenamed }) {
   }
   if (editing) {
     return (
-      <input autoFocus className="field max-w-xl py-1 text-2xl font-bold" value={value} aria-label="Document title"
+      <input autoFocus className="field max-w-xl py-1 text-xl font-bold sm:text-2xl" value={value} aria-label="Document title"
         onChange={(e) => setValue(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { setValue(doc.title); setEditing(false) } }} />
     )
   }
   return (
-    <button type="button" onClick={() => setEditing(true)} title="Rename" className="truncate text-left text-2xl font-bold tracking-tight hover:underline hover:decoration-rule hover:decoration-2 hover:underline-offset-4">
+    <button type="button" onClick={() => setEditing(true)} title="Rename" className="block max-w-full truncate text-left text-xl font-bold hover:underline hover:decoration-line-strong hover:decoration-2 hover:underline-offset-4 sm:text-2xl">
       {doc.title}
     </button>
   )
@@ -116,13 +117,13 @@ function Viewer({ doc, onWordClick }) {
 
   const tab = (key, label) => (
     <button type="button" onClick={() => setView(key)} aria-pressed={view === key}
-      className={`rounded-md px-3 py-1.5 text-sm font-medium ${view === key ? 'bg-ink text-white' : 'text-muted hover:text-ink'}`}>{label}</button>
+      className={`rounded-md px-3 py-1.5 text-sm font-medium ${view === key ? 'bg-accent text-accent-ink' : 'text-muted hover:text-ink'}`}>{label}</button>
   )
 
   const file = view === 'scan' ? preview : original
   return (
-    <section className="panel flex flex-col overflow-hidden lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.5rem)]" aria-label="Page image">
-      <div className="flex flex-wrap items-center gap-2 border-b border-rule px-3 py-2">
+    <section className="sheet flex flex-col overflow-hidden lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.5rem)]" aria-label="Page image">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
         <div className="flex gap-1">
           {doc.has_preview && tab('scan', isPdf ? 'Page 1' : 'Cleaned scan')}
           {tab('original', isPdf ? 'Original PDF' : 'Original photo')}
@@ -130,7 +131,7 @@ function Viewer({ doc, onWordClick }) {
         <div className="ml-auto flex items-center gap-1">
           {view === 'scan' && hasOverlay && (
             <label className="mr-2 flex cursor-pointer items-center gap-2 text-sm text-muted">
-              <input type="checkbox" checked={boxes} onChange={(e) => setBoxes(e.target.checked)} className="h-4 w-4 accent-ink" />
+              <input type="checkbox" checked={boxes} onChange={(e) => setBoxes(e.target.checked)} className="h-4 w-4 accent-[rgb(var(--accent))]" />
               Show OCR boxes
             </label>
           )}
@@ -143,24 +144,26 @@ function Viewer({ doc, onWordClick }) {
           )}
         </div>
       </div>
-      <div className="min-h-[24rem] flex-1 overflow-auto bg-ink-faint/50 p-4">
+      <div className="min-h-[22rem] flex-1 overflow-auto p-3 sm:p-5">
         {file.loading && <div className="grid h-80 place-items-center"><Loader2 className="animate-spin text-muted" aria-label="Loading image" /></div>}
         {file.error && <p className="grid h-80 place-items-center text-center text-sm text-muted">This file is no longer stored on the server.</p>}
-        {file.url && view === 'original' && isPdf && <iframe src={file.url} title="Original PDF" className="h-[70vh] w-full rounded bg-white" />}
+        {file.url && view === 'original' && isPdf && <iframe src={file.url} title="Original PDF" className="h-[70vh] w-full rounded bg-surface" />}
         {file.url && !(view === 'original' && isPdf) && (
           <div style={{ width: `${zoom * 100}%` }} className="mx-auto">
             {view === 'scan' && hasOverlay ? (
-              <OcrOverlay src={file.url} width={doc.overlay.width} height={doc.overlay.height} words={doc.overlay.words}
-                showBoxes={boxes} onWordClick={onWordClick} alt="Cleaned page with OCR word boxes" />
+              <Dimensioned width={doc.overlay.width} height={doc.overlay.height}>
+                <OcrOverlay src={file.url} width={doc.overlay.width} height={doc.overlay.height} words={doc.overlay.words}
+                  showBoxes={boxes} onWordClick={onWordClick} alt="Cleaned page with OCR word boxes" />
+              </Dimensioned>
             ) : (
-              <img src={file.url} alt={view === 'scan' ? 'Cleaned page' : 'Original upload'} className="w-full rounded shadow-sm" />
+              <img src={file.url} alt={view === 'scan' ? 'Cleaned page' : 'Original upload'} className="w-full rounded-[2px] shadow-sm" />
             )}
           </div>
         )}
       </div>
       {view === 'scan' && hasOverlay && boxes && (
-        <p className="flex items-center gap-2 border-t border-rule px-4 py-2 text-xs text-muted">
-          <span className="h-2.5 w-4 rounded-sm bg-marker" aria-hidden="true" />
+        <p className="flex items-center gap-2 border-t border-line px-4 py-2 text-xs text-muted">
+          <span className="h-2.5 w-4 rounded-[2px] border-[1.5px] border-[#E0481B] bg-[#E0481B]/20" aria-hidden="true" />
           Highlighted words have under {Math.round(REVIEW_THRESHOLD * 100)}% confidence. Click any word to find it in the text.
         </p>
       )}
@@ -244,7 +247,7 @@ function TextEditor({ doc, onSaved, editorRef }) {
 
   return (
     <div className="flex flex-col">
-      <div className="flex flex-wrap items-center gap-1 border-b border-rule px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1 border-b border-line px-3 py-2">
         <button type="button" className="btn-quiet py-1.5" onClick={runAutofix} disabled={fixing || !text.trim()} title="Fix common OCR errors such as 1O.5O and split words">
           {fixing ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}Auto-fix
         </button>
@@ -257,7 +260,7 @@ function TextEditor({ doc, onSaved, editorRef }) {
       </div>
 
       {finder && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-rule bg-paper px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-surface-2/60 px-3 py-2">
           <input className="field w-auto flex-1 py-1.5 text-sm" placeholder="Find" value={find} onChange={(e) => setFind(e.target.value)} aria-label="Find" />
           <input className="field w-auto flex-1 py-1.5 text-sm" placeholder="Replace with" value={replace} onChange={(e) => setReplace(e.target.value)} aria-label="Replace with" />
           <span className="w-20 text-xs text-muted">{find ? `${matches} ${matches === 1 ? 'match' : 'matches'}` : ''}</span>
@@ -266,16 +269,16 @@ function TextEditor({ doc, onSaved, editorRef }) {
       )}
 
       {notice && (
-        <p role="status" className={`border-b border-rule px-4 py-2 text-sm ${notice.tone === 'bad' ? 'bg-bad/10 text-bad' : notice.tone === 'ok' ? 'bg-ok/10 text-ok' : 'bg-marker-wash'}`}>{notice.text}</p>
+        <p role="status" className={`border-b border-line px-4 py-2 text-sm ${notice.tone === 'bad' ? 'bg-red/10 text-red' : notice.tone === 'ok' ? 'bg-ok/10 text-ok' : 'bg-accent/10'}`}>{notice.text}</p>
       )}
 
       <textarea ref={editorRef} value={text} onChange={(e) => setText(e.target.value)} spellCheck="false" aria-label="Extracted text"
-        className="min-h-[60vh] w-full resize-y border-0 bg-white px-5 py-4 font-mono text-[0.88rem] leading-relaxed text-ink focus:outline-none focus-visible:shadow-none focus-visible:outline-none"
+        className="min-h-[55vh] w-full resize-y border-0 bg-surface px-4 py-4 font-mono sm:px-5 text-[0.88rem] leading-relaxed text-ink focus:outline-none focus-visible:shadow-none focus-visible:outline-none"
         placeholder="No text was found. Try reprocessing with another language, or upload a sharper photo." />
 
-      <div className="flex flex-wrap items-center gap-3 border-t border-rule px-4 py-2 text-xs text-muted">
+      <div className="flex flex-wrap items-center gap-3 border-t border-line px-4 py-2 text-xs text-muted">
         <span>{words} words</span>
-        {dirty && <span className="font-medium text-warn">Unsaved changes. Press Ctrl+S to save.</span>}
+        {dirty && <span className="font-medium text-red">Unsaved changes. Press Ctrl+S to save.</span>}
         {doc.has_corrections && !dirty && (
           <button type="button" className="ml-auto underline underline-offset-2 hover:text-ink" onClick={() => { edit(doc.extracted_text, 'Restored the original OCR text. Save to keep it.') }}>
             Restore the original OCR text
@@ -325,7 +328,7 @@ function Details({ doc, onSaved }) {
                 <label key={name} className="grid grid-cols-[8rem_1fr] items-center gap-3">
                   <span className="text-sm text-muted">{FIELD_LABELS[name] || name}</span>
                   <span className="relative">
-                    <input className={`field py-1.5 ${check ? 'border-marker-deep bg-marker-wash' : ''}`} value={values[name]}
+                    <input className={`field py-1.5 ${check ? 'border-red/60 bg-red/10' : ''}`} value={values[name]}
                       onChange={(e) => setValues({ ...values, [name]: e.target.value })} placeholder="Not found" />
                     {field?.verified_by_user && <Check size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-ok" aria-label="Confirmed by you" />}
                   </span>
@@ -336,7 +339,7 @@ function Details({ doc, onSaved }) {
               <button type="submit" className="btn-secondary py-1.5" disabled={!changed || saving}>{saving && <Loader2 size={15} className="animate-spin" />}Confirm values</button>
               {message && <span className="text-sm text-muted">{message}</span>}
             </div>
-            <p className="text-xs text-muted">Yellow fields come from low-confidence text. Check them against the image.</p>
+            <p className="text-xs text-muted">Highlighted fields come from low-confidence text. Check them against the image.</p>
           </form>
         )}
       </section>
@@ -365,7 +368,7 @@ function Details({ doc, onSaved }) {
         {doc.pages.length > 1 && (
           <table className="mt-4 w-full text-left text-sm">
             <thead className="text-muted"><tr><th className="py-1 font-medium">Page</th><th className="py-1 font-medium">Read from</th><th className="py-1 font-medium">Characters</th></tr></thead>
-            <tbody className="divide-y divide-rule">
+            <tbody className="divide-y divide-line">
               {doc.pages.map((page) => (
                 <tr key={page.page}>
                   <td className="py-1.5">{page.page}</td>
@@ -390,7 +393,7 @@ export default function Workspace() {
   const navigate = useNavigate()
   const [doc, setDoc] = useState(null)
   const [error, setError] = useState('')
-  const [tab, setTab] = useState('text')
+  const [pane, setPane] = useState('text') // phones: page | text | details; desktop shows the page alongside
   const [exporting, setExporting] = useState('')
   const [config, setConfig] = useState(null)
   const [languages, setLanguages] = useState('en')
@@ -430,7 +433,7 @@ export default function Workspace() {
   }, [doc])
 
   const findInText = useCallback((word) => {
-    setTab('text')
+    setPane('text')
     requestAnimationFrame(() => {
       const area = editorRef.current
       if (!area) return
@@ -477,45 +480,53 @@ export default function Workspace() {
   }
 
   const busy = doc.status === 'queued' || doc.status === 'processing'
-  const meta = [
-    doc.status === 'completed' && (TYPE_LABELS[doc.document_type] || 'Document'),
-    doc.page_count > 1 && `${doc.page_count} pages`,
-    doc.status === 'completed' && doc.average_confidence != null && `${percent(doc.average_confidence)} confidence`,
-    doc.original_filename,
-  ].filter(Boolean)
 
   return (
     <div>
-      <Link to="/documents" className="text-sm text-muted hover:text-ink">Your documents</Link>
-      <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-3"><Title doc={doc} onRenamed={setDoc} /><StatusPill status={doc.status} /></div>
-          <p className="mt-1 text-sm text-muted">{meta.join(', ')}</p>
+      <Link to="/documents" className="annotation hover:text-ink">Your documents</Link>
+      <div className="mt-2 flex flex-col gap-3 lg:flex-row lg:items-stretch">
+        {/* Drawing title block */}
+        <div className="grid min-w-0 flex-1 grid-cols-2 overflow-hidden rounded-sm border border-line bg-line [gap:1px] sm:grid-cols-4 lg:grid-cols-[minmax(0,1fr)_repeat(4,7.5rem)]">
+          <div className="col-span-2 min-w-0 bg-surface px-4 py-3 sm:col-span-4 lg:col-span-1">
+            <div className="flex min-w-0 items-center gap-3"><div className="min-w-0"><Title doc={doc} onRenamed={setDoc} /></div><StatusPill status={doc.status} /></div>
+            <p className="annotation mt-1 truncate">{doc.original_filename}</p>
+          </div>
+          {[
+            ['Type', doc.status === 'completed' ? (TYPE_LABELS[doc.document_type] || 'Document') : '—'],
+            ['Pages', doc.page_count],
+            ['Confidence', doc.status === 'completed' ? percent(doc.average_confidence) : '—'],
+            ['Read in', doc.processing_duration ? `${doc.processing_duration.toFixed(1)} s` : '—'],
+          ].map(([label, value]) => (
+            <div key={label} className="min-w-0 bg-surface px-3 py-2.5 sm:px-4">
+              <p className="annotation truncate">{label}</p>
+              <p className="mt-0.5 truncate font-semibold">{value}</p>
+            </div>
+          ))}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 lg:flex-col lg:items-stretch lg:justify-center">
           {doc.status === 'completed' && (
-            <Menu label={exporting ? `Preparing ${exporting}` : 'Export'} icon={exporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} buttonClass="btn-primary">
+            <Menu label={exporting ? `Preparing ${exporting}` : 'Export'} icon={exporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} buttonClass="btn-primary min-h-[44px] flex-1 lg:w-40">
               {EXPORTS.map((option) => <MenuItem key={option.label} title={option.label} note={option.note} onClick={() => runExport(option)} disabled={Boolean(exporting)} />)}
             </Menu>
           )}
-          <Menu icon={<MoreHorizontal size={16} />} buttonClass="btn-secondary px-3" label="">
-            <MenuItem title="Read again" note="Run OCR again with the languages below" onClick={runReprocess} disabled={busy} />
+          <Menu icon={<MoreHorizontal size={16} />} buttonClass="btn-secondary min-h-[44px] px-3 lg:w-40" label="">
+            <MenuItem title="Read again" note="Run OCR again with the languages chosen below" onClick={runReprocess} disabled={busy} />
             <MenuItem title="Delete document" danger onClick={remove} />
           </Menu>
         </div>
       </div>
 
-      {error && <p role="alert" className="mt-4 flex items-center gap-2 rounded-lg bg-bad/10 px-4 py-3 text-sm text-bad"><AlertCircle size={16} />{error}</p>}
+      {error && <p role="alert" className="mt-4 flex items-center gap-2 rounded-lg bg-red/10 px-4 py-3 text-sm text-red"><AlertCircle size={16} />{error}</p>}
 
       {busy && (
-        <div className="panel mt-6 max-w-lg p-6">
+        <div className="sheet mt-6 max-w-lg p-6">
           <p className="mb-4 font-semibold">Reading the document</p>
           <ProgressSteps stage={doc.progress_stage} />
         </div>
       )}
 
       {doc.status === 'failed' && (
-        <div className="panel mt-6 max-w-2xl p-6">
+        <div className="sheet mt-6 max-w-2xl p-6">
           <p className="font-semibold">The text could not be read</p>
           <p className="mt-1 text-muted">{doc.failure_reason}</p>
           {config && <div className="mt-5"><LanguagePicker options={config.languages} value={languages} onChange={setLanguages} /></div>}
@@ -524,29 +535,38 @@ export default function Workspace() {
       )}
 
       {doc.status === 'completed' && (
-        <div className="mt-6 grid items-start gap-6 lg:grid-cols-2">
-          <Viewer doc={doc} onWordClick={findInText} />
-          <section className="panel overflow-hidden" aria-label="Text and details">
-            <div className="flex items-center gap-1 border-b border-rule px-3 pt-2">
-              {[['text', 'Text'], ['details', 'Details']].map(([key, label]) => (
-                <button key={key} type="button" onClick={() => setTab(key)} aria-pressed={tab === key}
-                  className={`-mb-px border-b-2 px-3 py-2 text-sm font-semibold ${tab === key ? 'border-ink text-ink' : 'border-transparent text-muted hover:text-ink'}`}>
-                  {label}
-                </button>
-              ))}
-            </div>
-            {uncertain.length > 0 && tab === 'text' && (
-              <div className="flex flex-wrap items-center gap-2 border-b border-rule bg-marker-wash/60 px-4 py-2 text-sm">
-                <span className="text-muted">Check these words:</span>
-                {uncertain.map((word) => (
-                  <button key={word.text} type="button" onClick={() => findInText(word)} className="rounded bg-marker px-1.5 font-mono text-[0.82rem] hover:bg-marker-deep">{word.text}</button>
-                ))}
+        <>
+          <div className="mt-5 grid grid-cols-3 rounded-sm border border-line bg-surface p-1 lg:hidden" role="tablist" aria-label="Document view">
+            {[['page', 'Page'], ['text', 'Text'], ['details', 'Details']].map(([key, label]) => (
+              <button key={key} type="button" role="tab" aria-selected={pane === key} onClick={() => setPane(key)}
+                className={`min-h-[40px] rounded-[3px] text-sm font-semibold ${pane === key ? 'bg-accent text-accent-ink' : 'text-muted'}`}>{label}</button>
+            ))}
+          </div>
+          <div className="mt-4 grid items-start gap-6 lg:mt-6 lg:grid-cols-2">
+            <div className={pane === 'page' ? 'block' : 'hidden lg:block'}><Viewer doc={doc} onWordClick={findInText} /></div>
+            <section className={`sheet overflow-hidden ${pane === 'page' ? 'hidden lg:block' : ''}`} aria-label="Text and details">
+              <div className="hidden items-center gap-1 border-b border-line px-3 pt-2 lg:flex">
+                {[['text', 'Text'], ['details', 'Details']].map(([key, label]) => {
+                  const active = (pane === 'details' ? 'details' : 'text') === key
+                  return (
+                    <button key={key} type="button" onClick={() => setPane(key)} aria-pressed={active}
+                      className={`-mb-px border-b-2 px-3 py-2 text-sm font-semibold ${active ? 'border-accent text-ink' : 'border-transparent text-muted hover:text-ink'}`}>{label}</button>
+                  )
+                })}
               </div>
-            )}
-            <div hidden={tab !== 'text'}><TextEditor key={editorKey} doc={doc} onSaved={setDoc} editorRef={editorRef} /></div>
-            {tab === 'details' && <Details key={doc.updated_at} doc={doc} onSaved={setDoc} />}
-          </section>
-        </div>
+              {uncertain.length > 0 && pane !== 'details' && (
+                <div className="flex flex-wrap items-center gap-2 border-b border-line bg-red/5 px-4 py-2.5 text-sm">
+                  <span className="text-muted">Check these words:</span>
+                  {uncertain.map((word) => (
+                    <button key={word.text} type="button" onClick={() => findInText(word)} className="redline min-h-[30px] px-1.5 font-mono text-[0.82rem] text-red hover:bg-red/25">{word.text}</button>
+                  ))}
+                </div>
+              )}
+              <div hidden={pane === 'details'}><TextEditor key={editorKey} doc={doc} onSaved={setDoc} editorRef={editorRef} /></div>
+              {pane === 'details' && <Details key={doc.updated_at} doc={doc} onSaved={setDoc} />}
+            </section>
+          </div>
+        </>
       )}
 
       {doc.status === 'completed' && config && (

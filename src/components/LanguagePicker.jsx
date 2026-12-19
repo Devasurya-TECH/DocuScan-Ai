@@ -13,7 +13,7 @@ export default function LanguagePicker({ options, value, onChange }) {
           const on = selected.includes(option.code)
           return (
             <button key={option.code} type="button" aria-pressed={on} onClick={() => toggle(option.code)}
-              className={`rounded-full border px-3 py-1 text-sm transition-colors ${on ? 'border-ink bg-ink text-white' : 'border-rule bg-white text-ink hover:border-ink/40'}`}>
+              className={`min-h-[38px] rounded-sm border px-3 text-sm transition-colors ${on ? 'border-accent bg-accent/15 font-semibold text-accent' : 'border-line bg-surface text-ink hover:border-line-strong'}`}>
               {option.label}
             </button>
           )

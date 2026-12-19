@@ -1,14 +1,14 @@
 const STYLES = {
-  completed: ['bg-ok/10 text-ok', 'Ready'],
-  failed: ['bg-bad/10 text-bad', 'Failed'],
-  processing: ['bg-ink-faint text-ink', 'Reading'],
-  queued: ['bg-ink-faint text-ink', 'Queued'],
+  completed: ['border-ok/40 text-ok', 'Ready'],
+  failed: ['border-red/50 text-red', 'Failed'],
+  processing: ['border-accent/50 text-accent', 'Reading'],
+  queued: ['border-accent/50 text-accent', 'Queued'],
 }
 
 export default function StatusPill({ status }) {
   const [style, label] = STYLES[status] || STYLES.queued
   return (
-    <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${style}`}>
+    <span className={`inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-xs ${style}`}>
       {(status === 'processing' || status === 'queued') && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />}
       {label}
     </span>

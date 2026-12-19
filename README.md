@@ -6,7 +6,7 @@ DocuScan finds the page in a phone photo, flattens it, removes shadows, reads it
 
 ![Landing page with a real OCR result: low-confidence words are highlighted](docs/screenshots/landing.png)
 
-| Review and edit | On a phone |
+| Review and edit (dark theme) | On a phone |
 | --- | --- |
 | ![Workspace with OCR boxes, editable text and exports](docs/screenshots/workspace.png) | ![Mobile workspace](docs/screenshots/mobile.png) |
 
@@ -82,7 +82,7 @@ OCR pass, a trade I made for the accuracy gain. Field extraction on the six rece
 
 | Layer | Tools |
 | --- | --- |
-| Frontend | React 18, Vite, Tailwind CSS, React Router, Axios |
+| Frontend | React 18, Vite, Tailwind CSS (light and dark "blueprint" themes), React Router, Axios |
 | API | Django 5/6, Django REST Framework, SimpleJWT, django-cors-headers, WhiteNoise |
 | Computer vision and OCR | OpenCV, Pillow, Tesseract 5 (pytesseract), PDFium (pypdfium2), optional docTR |
 | Documents | python-docx, ReportLab, pypdf |
