@@ -1,327 +1,230 @@
-import os
+"""Orchestrates OCR for one stored ``Document``.
+
+Images go straight to the page pipeline. PDFs are handled page by page:
+text-layer pages are read directly, scanned pages are rendered and OCR'd.
+Progress is written to the database at every stage; those writes double as a
+heartbeat so a crashed job can be detected (see ``tasks.recover_stale``).
+"""
+
+from __future__ import annotations
+
 import logging
-import tempfile
-from pathlib import Path
+import os
+import time
 
 import cv2
-import numpy as np
 from django.core.files.base import ContentFile
-from django.db import close_old_connections, connections as db_connections
 
-from .image_processing import correct_perspective, load_image
-from .image_enhancement import assess_quality, build_ocr_variants, recovery_strategies
-from .ocr_service import run_ocr
-from .document_representation import build_document_representation
-from .capture_analysis import find_safe_document_boundary
-from .script_detection import annotate_detection_languages
-from documents.models import Document
+from .document_understanding import understand_document
+from .image_processing import assess_quality, load_image_bytes
+from .layout_analysis import analyse_layout
+from .ocr_pipeline import DEFAULT_MAX_DIM, recognise_page
+from .pdf_ingestion import open_pdf, read_page, render_page
+from .script_detection import identify_scripts
 
 logger = logging.getLogger(__name__)
 
-
-# Benchmarks can include every variant. The upload path intentionally limits
-# candidates to avoid making ordinary document processing unnecessarily slow.
-# Normal uploads start with the best-performing baseline (colour). Recovery
-# variants run only when that first OCR pass is too weak to trust.
-PRODUCTION_OCR_VARIANTS = ('color',)
-RECOVERY_OCR_VARIANTS = ('enhanced_color',)
-RECOVERY_CONFIDENCE_THRESHOLD = 0.50
+MAX_PDF_PAGES = int(os.environ.get('OCR_MAX_PDF_PAGES', '10'))
 
 
-def _candidate_score(detections):
-    """Score useful, confident text coverage without treating confidence as CER.
-
-    A raw confidence sum unfairly rewards candidates that emit many tiny or
-    low-confidence fragments. Character-weighted confidence better reflects
-    whether a pass recovered readable document content. Final OCR quality is
-    still measured only against verified ground truth with CER/WER.
-    """
-    useful = [
-        item for item in detections
-        if item['text'].strip() and item['confidence'] >= 0.25
-    ]
-    coverage = sum(min(len(item['text'].strip()), 80) for item in useful)
-    weighted_confidence = sum(
-        min(len(item['text'].strip()), 80) * item['confidence']
-        for item in useful
-    )
-    weak_fragments = sum(
-        1 for item in detections
-        if item['text'].strip() and item['confidence'] < 0.25
-    )
-    return round(weighted_confidence + (coverage * 0.08) - (weak_fragments * 0.5), 6)
+class ProcessingCancelled(Exception):
+    """The document was deleted or superseded while we were working on it."""
 
 
-def _resize_if_oversized(image, max_dim=1280):
-    h, w = image.shape[:2]
-    if max(h, w) > max_dim:
-        scale = max_dim / float(max(h, w))
-        new_w, new_h = int(w * scale), int(h * scale)
-        return cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    return image
-
-
-def select_ocr_candidate(image, languages=None):
-    """Use one fast pass with docTR/primary engine, then recover only when its signal is weak."""
-    resized = _resize_if_oversized(image, max_dim=1280)
-    candidates = []
-
-    def add_candidates(strategy_names):
-        for strategy, candidate_image in build_ocr_variants(resized, strategy_names).items():
-            detections, elapsed = run_ocr(candidate_image, languages=languages)
-            confidences = [item['confidence'] for item in detections]
-            candidates.append({
-                'strategy': strategy,
-                'image': candidate_image,
-                'detections': detections,
-                'elapsed_seconds': elapsed,
-                'score': _candidate_score(detections),
-                'average_confidence': (
-                    sum(confidences) / len(confidences) if confidences else None
-                ),
-            })
-
-    add_candidates(PRODUCTION_OCR_VARIANTS)
-    primary = candidates[0]
-    if (
-        primary['score'] <= 0
-        or primary['average_confidence'] is None
-        or primary['average_confidence'] < RECOVERY_CONFIDENCE_THRESHOLD
-    ):
-        add_candidates(RECOVERY_OCR_VARIANTS)
-
-    return max(candidates, key=lambda candidate: candidate['score']), candidates
-
-
-from .pdf_ingestion import is_pdf, extract_pdf_data
-
-
-def safe_open_image(field_file):
-    """
-    Safely load an image from a Django FieldFile whether stored locally, in S3,
-    or in memory, returning a numpy BGR image array.
-    """
-    try:
-        if hasattr(field_file, 'path') and os.path.exists(field_file.path):
-            img = cv2.imread(field_file.path)
-            if img is not None:
-                return img
-    except (NotImplementedError, AttributeError, ValueError):
-        pass
-
+def read_file_bytes(field_file) -> bytes:
     try:
         field_file.open('rb')
-        content = field_file.read()
-        if not content:
-            raise FileNotFoundError("Uploaded file content is empty or missing from storage.")
-        arr = np.frombuffer(content, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Could not decode image from uploaded file bytes.")
-        return img
-    except Exception as exc:
-        raise FileNotFoundError(f"Source file could not be read from storage: {exc}") from exc
-    finally:
         try:
-            field_file.close()
-        except Exception:
-            pass
-
-
-def safe_get_pdf_path(field_file):
-    """
-    Ensure PDF file is accessible via local path for pypdf / pypdfium2.
-    Returns (path_str, is_temporary_bool).
-    """
-    try:
-        if hasattr(field_file, 'path') and os.path.exists(field_file.path):
-            return field_file.path, False
-    except (NotImplementedError, AttributeError, ValueError):
-        pass
-
-    try:
-        field_file.open('rb')
-        content = field_file.read()
-        if not content:
-            raise FileNotFoundError("PDF file content is empty or missing from storage.")
-        tmp = tempfile.NamedTemporaryFile(suffix='.pdf', delete=False)
-        tmp.write(content)
-        tmp.flush()
-        tmp.close()
-        return tmp.name, True
-    finally:
-        try:
-            field_file.close()
-        except Exception:
-            pass
-
-
-def process_document(document, languages=None):
-    """Create the enhanced scan and OCR data for a saved document record.
-
-    Boundary detection is best-effort: a valid image that has no detectable page
-    is still enhanced and sent to OCR instead of being discarded.
-    """
-    if not document.uploaded_file:
-        raise ValueError("Document has no uploaded file associated.")
-
-    # Determine if the file is a PDF
-    file_name = document.uploaded_file.name.lower() if document.uploaded_file.name else ''
-    is_pdf_file = file_name.endswith('.pdf')
-
-    # Handle multi-page PDF documents
-    if is_pdf_file:
-        document.progress_stage = 'pdf_extraction'
-        document.progress_percent = 20
-        document.save(update_fields=['progress_stage', 'progress_percent', 'updated_at'])
-
-        pdf_path, is_temp = safe_get_pdf_path(document.uploaded_file)
-        try:
-            db_connections.close_all()
-            total_pages, pages = extract_pdf_data(pdf_path)
-            close_old_connections()
-            document.is_multipage = total_pages > 1
-            document.page_count = total_pages
-            document.pages_data = pages
-
-            # If PDF has extractable text, combine
-            combined_pdf_text = '\n\n'.join(p['text'] for p in pages if p.get('text'))
-            if combined_pdf_text.strip():
-                document.extracted_text = combined_pdf_text
-                document.ocr_engine = 'pypdf:digital_pdf'
-                document.status = 'completed'
-                document.progress_stage = 'completed'
-                document.progress_percent = 100
-                document.document_type = 'general_printed_document'
-                # Check status before final save
-                if document.id:
-                    current = Document.objects.filter(pk=document.id).values('status', 'job_id').first()
-                    if current and current['status'] != 'processing':
-                        logger.warning(
-                            "Document %s status was modified to '%s' externally; preserving status.",
-                            document.id, current['status'],
-                        )
-                        document.status = current['status']
-                        return document
-                document.save()
-                return document
+            data = field_file.read()
         finally:
-            if is_temp and os.path.exists(pdf_path):
-                try:
-                    os.unlink(pdf_path)
-                except OSError:
-                    pass
+            field_file.close()
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        raise FileNotFoundError('The original file is no longer in storage. Please upload it again.') from exc
+    if not data:
+        raise FileNotFoundError('The original file is empty or missing from storage.')
+    return data
 
-    # Standard image / photographed document pipeline
-    document.progress_stage = 'boundary_detection'
-    document.progress_percent = 25
-    document.save(update_fields=['progress_stage', 'progress_percent', 'updated_at'])
 
-    source_image = safe_open_image(document.uploaded_file)
-    # Downsample high-res inputs to 1280 max dimension upfront to save memory and acceleration
-    source_image = _resize_if_oversized(source_image, max_dim=1280)
+def _encode_png(image) -> bytes:
+    ok, encoded = cv2.imencode('.png', image, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+    if not ok:
+        raise ValueError('Could not encode the processed page image.')
+    return encoded.tobytes()
 
-    corners, capture = find_safe_document_boundary(source_image)
-    try:
-        if corners is None:
-            raise ValueError('No safe perspective boundary')
-        scan_image = correct_perspective(source_image, corners)
-    except ValueError:
-        scan_image = source_image
 
-    document.progress_stage = 'ocr_inference'
-    document.progress_percent = 50
-    document.save(update_fields=['progress_stage', 'progress_percent', 'updated_at'])
+def _page_words(result, page_number):
+    return [{**word, 'page': page_number} for word in result.words]
 
-    # Explicitly release database connection before the compute-heavy OCR candidate selection.
-    # Tesseract and OCR variant evaluation run without needing an open DB socket.
-    db_connections.close_all()
-    selected, candidates = select_ocr_candidate(scan_image, languages=languages)
-    close_old_connections()
-    processed_image = selected['image']
-    encoded, data = cv2.imencode('.png', processed_image)
-    if not encoded:
-        raise ValueError('Could not create the processed document image.')
 
-    original_stem = Path(document.uploaded_file.name).stem
-    document.processed_file.save(
-        f'{original_stem}_scan.png',
-        ContentFile(data.tobytes()),
-        save=False,
-    )
-
-    document.progress_stage = 'layout_analysis'
-    document.progress_percent = 75
-    document.save(update_fields=['progress_stage', 'progress_percent', 'updated_at'])
-
-    detections = selected['detections']
-    script_metadata = annotate_detection_languages(detections)
-    document.ocr_results = detections
-    document.extracted_text = '\n'.join(item['text'] for item in detections)
-    document.average_confidence = (
-        sum(item['confidence'] for item in detections) / len(detections)
-        if detections else None
-    )
-    if detections:
-        document.ocr_engine = f"{detections[0].get('engine', 'unknown')}:{detections[0].get('model_name', 'unknown')}"
-    else:
-        document.ocr_engine = 'unknown'
-    document.processing_strategy = selected['strategy']
-    document.boundary_detected = corners is not None
-    document.quality_metrics = {
-        **assess_quality(source_image),
-        'capture': capture,
-        'script_detection': script_metadata,
-        'ocr_candidates': [
-            {
-                'strategy': candidate['strategy'],
-                'detection_count': len(candidate['detections']),
-                'average_confidence': candidate['average_confidence'],
-                'selection_score': candidate['score'],
-                'processing_seconds': round(candidate['elapsed_seconds'], 3),
-            }
-            for candidate in candidates
-        ],
-        'low_confidence_regions': [
-            {'text': item['text'], 'confidence': item['confidence'], 'bounding_box': item['bounding_box']}
-            for item in detections if item['confidence'] < 0.70
-        ],
+def _page_record(number, source, *, width, height, lines, text, scale=None, **extra):
+    return {
+        'page': number,
+        'source': source,                 # 'ocr' | 'text_layer' | 'skipped'
+        'width': int(width),
+        'height': int(height),
+        'render_scale': scale,            # pixels per PDF point, for text overlays
+        'char_count': sum(1 for ch in text if not ch.isspace()),
+        'lines': lines,
+        **extra,
     }
-    document.processing_duration = round(sum(candidate['elapsed_seconds'] for candidate in candidates), 3)
-    
-    document.progress_stage = 'document_understanding'
-    document.progress_percent = 90
-    document.save(update_fields=['progress_stage', 'progress_percent', 'updated_at'])
-    
-    document.document_data = build_document_representation(
-        detections,
-        page_width=processed_image.shape[1],
-        page_height=processed_image.shape[0],
-    )
-    document.document_type = document.document_data['document_type']['type']
 
-    # Optimistic concurrency check before marking completed:
-    # Ensure the document was not marked failed, cancelled, or superseded by a newer retry
-    close_old_connections()
-    if document.id:
-        current_state = Document.objects.filter(pk=document.id).values('status', 'job_id').first()
-        if current_state:
-            if current_state['status'] != 'processing':
-                logger.warning(
-                    "Document %s status was externally modified to '%s'; preserving state, not completing.",
-                    document.id, current_state['status'],
-                )
-                document.status = current_state['status']
-                return document
-            if document.job_id and current_state['job_id'] != document.job_id:
-                logger.warning(
-                    "Document %s job_id was superseded (%s -> %s); discarding results.",
-                    document.id, document.job_id, current_state['job_id'],
-                )
-                return document
 
-    document.status = 'completed'
-    document.progress_stage = 'completed'
-    document.progress_percent = 100
-    document.save()
+def _process_image(document, data, languages, report):
+    report('detecting_page', 25)
+    image = load_image_bytes(data)
+    report('recognising_text', 45)
+    result = recognise_page(image, languages)
+    pages = [_page_record(
+        1, 'ocr', width=result.image.shape[1], height=result.image.shape[0],
+        lines=result.lines, text=result.text, strategy=result.strategy,
+        seconds=result.seconds, mean_confidence=result.mean_confidence,
+    )]
+    meta = {
+        'capture': result.capture,
+        'quality': result.quality,
+        'rotation': result.rotation,
+        'strategy': result.strategy,
+    }
+    return {
+        'text': result.text,
+        'words': _page_words(result, 1),
+        'pages': pages,
+        'preview': result.image,
+        'engine': result.engine,
+        'strategy': result.strategy,
+        'boundary_detected': result.capture.get('mode') == 'perspective_corrected',
+        'meta': meta,
+    }
+
+
+def _process_pdf(document, data, languages, report):
+    pdf = open_pdf(data)
+    try:
+        total = len(pdf)
+        if total == 0:
+            raise ValueError('The PDF has no pages.')
+        limit = min(total, MAX_PDF_PAGES)
+        texts, words, pages = [], [], []
+        preview, engine, strategy = None, None, None
+        ocr_pages = 0
+        for index in range(limit):
+            report(f'page_{index + 1}_of_{limit}', 20 + int(65 * index / limit))
+            info = read_page(pdf, index)
+            if info.has_text_layer:
+                if preview is None:
+                    preview, _ = render_page(pdf, index, DEFAULT_MAX_DIM)
+                lines = [{'key': f't{index}-{n}', 'text': line, 'box': None, 'confidence': 1.0}
+                         for n, line in enumerate(info.text.split('\n')) if line.strip()]
+                pages.append(_page_record(info.number, 'text_layer', width=info.width_pt, height=info.height_pt,
+                                          lines=lines, text=info.text, rotation=info.rotation))
+                texts.append(info.text)
+                continue
+            image, scale = render_page(pdf, index, DEFAULT_MAX_DIM)
+            result = recognise_page(image, languages, is_photo=False)
+            ocr_pages += 1
+            engine, strategy = engine or result.engine, strategy or result.strategy
+            if preview is None:
+                preview = result.image
+            # Boxes refer to the rendered image. The renderer may have rescaled it
+            # in ``prepare_for_ocr``; record the real pixels-per-point scale.
+            effective_scale = scale * result.image.shape[1] / image.shape[1]
+            pages.append(_page_record(
+                info.number, 'ocr', width=result.image.shape[1], height=result.image.shape[0],
+                lines=result.lines, text=result.text, scale=effective_scale, rotation=info.rotation,
+                strategy=result.strategy, seconds=result.seconds, mean_confidence=result.mean_confidence,
+            ))
+            words.extend(_page_words(result, info.number))
+            texts.append(result.text)
+        for number in range(limit + 1, total + 1):
+            pages.append(_page_record(number, 'skipped', width=0, height=0, lines=[], text=''))
+    finally:
+        pdf.close()
+
+    text_pages = sum(1 for page in pages if page['source'] == 'text_layer')
+    if ocr_pages and text_pages:
+        engine_label = f'{engine} + pdf-text-layer'
+    elif ocr_pages:
+        engine_label = engine
+    else:
+        engine_label = 'pdf-text-layer'
+    return {
+        'text': '\n\n'.join(text for text in texts if text.strip()),
+        'words': words,
+        'pages': pages,
+        'preview': preview,
+        'engine': engine_label,
+        'strategy': strategy or 'pdf_text_layer',
+        'boundary_detected': False,
+        'meta': {
+            'pages_total': total,
+            'pages_ocr': ocr_pages,
+            'pages_text_layer': text_pages,
+            'pages_skipped': max(0, total - limit),
+            'quality': assess_quality(preview) if preview is not None else {},
+        },
+    }
+
+
+def _understanding(text, pages, words):
+    """Document type and key fields (vendor, date, total...) from the text."""
+    lines = []
+    for page in pages:
+        for index, line in enumerate(page['lines']):
+            lines.append({'id': f"p{page['page']}-{index}", 'text': line['text'], 'confidence': line['confidence']})
+    tables = []
+    first_page_words = [w for w in words if w.get('page') == 1]
+    if first_page_words:
+        detections = [{
+            'text': w['text'], 'confidence': w['confidence'],
+            'bounding_box': [[w['box'][0], w['box'][1]], [w['box'][2], w['box'][1]], [w['box'][2], w['box'][3]], [w['box'][0], w['box'][3]]],
+        } for w in first_page_words]
+        tables = analyse_layout(detections).get('tables', [])
+    understanding = understand_document({'lines': lines, 'tables': tables})
+    understanding['scripts'] = identify_scripts(text)
+    return understanding
+
+
+def process_document(document, languages=None, on_progress=None):
+    """Run OCR for ``document`` and persist the results on it.
+
+    ``on_progress(stage, percent)`` is called at each stage; it should save the
+    progress and raise ``ProcessingCancelled`` if the job is no longer wanted.
+    """
+    started = time.perf_counter()
+    report = on_progress or (lambda stage, percent: None)
+    if not document.uploaded_file:
+        raise ValueError('Document has no uploaded file.')
+
+    languages = tuple(languages or [code for code in document.ocr_languages.split(',') if code] or ['en'])
+    report('reading_file', 10)
+    data = read_file_bytes(document.uploaded_file)
+    is_pdf = data[:5] == b'%PDF-'
+    output = (_process_pdf if is_pdf else _process_image)(document, data, languages, report)
+
+    report('understanding_document', 90)
+    understanding = _understanding(output['text'], output['pages'], output['words'])
+    confidences = [w['confidence'] for w in output['words']]
+
+    if output['preview'] is not None:
+        document.processed_file.save(f'{document.pk}_page1.png', ContentFile(_encode_png(output['preview'])), save=False)
+
+    document.extracted_text = output['text']
+    document.corrected_text = None
+    document.ocr_results = output['words']
+    document.pages_data = output['pages']
+    document.page_count = len(output['pages'])
+    document.is_multipage = document.page_count > 1
+    document.average_confidence = round(sum(confidences) / len(confidences), 4) if confidences else None
+    document.ocr_engine = output['engine']
+    document.processing_strategy = output['strategy']
+    document.boundary_detected = output['boundary_detected']
+    document.quality_metrics = {
+        **output['meta'],
+        'languages': list(languages),
+        'word_count': len(output['text'].split()),
+        'low_confidence_words': sum(1 for value in confidences if value < 0.6),
+    }
+    document.document_type = understanding['document_type']['type']
+    document.document_data = understanding
+    document.processing_duration = round(time.perf_counter() - started, 3)
     return document

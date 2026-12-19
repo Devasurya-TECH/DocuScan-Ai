@@ -1,407 +1,320 @@
 import logging
-import uuid
-from pathlib import Path
+import mimetypes
+import secrets
+from datetime import timedelta
 
-from django.utils import timezone
-
+from django.conf import settings
 from django.contrib.auth.models import User
-from django.http import FileResponse, Http404
+from django.db.models import Avg, Count, Q, Sum
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import Document, DocumentExport
+from .models import Document
 from .serializers import (
-    DocumentCorrectionSerializer,
-    DocumentExportSerializer,
+    GUEST_PREFIX,
+    AutocorrectSerializer,
+    CorrectionSerializer,
+    DocumentDetailSerializer,
     DocumentListSerializer,
-    DocumentSerializers,
     DocumentStatusSerializer,
-    ExportRequestSerializer,
-    QuestionAnsweringSerializer,
-    UserRegisterSerializer,
+    ExportSerializer,
+    FieldsSerializer,
+    RegisterSerializer,
+    ReprocessSerializer,
+    UploadSerializer,
     UserSerializer,
+    default_title,
 )
-from .services.correction_service import apply_human_correction
-from .services.export_service import create_export
-from .services.rag_service import answer_document_question
-from .tasks import process_document_task
+from .services.correction_service import save_text, verify_fields
+from .services.export_service import ExportError, export_document
+from .services.file_security import MAX_FILE_SIZE
+from .services.ocr import configured_engine_name
+from .services.ocr.tesseract_engine import LANGUAGE_LABELS, installed_languages
+from .services.ocr_cleanup import autocorrect_text
+from .tasks import recover_stale, start_job
 
 logger = logging.getLogger(__name__)
 
 
-def _get_user_or_default(request):
-    """
-    Returns the authenticated user or falls back to the default demo user
-    to ensure seamless local development and backwards compatibility.
-    """
-    if request.user and request.user.is_authenticated:
-        return request.user
-    demo_user = User.objects.filter(username='demo').first()
-    if not demo_user:
-        demo_user = User.objects.create_user(username='demo', email='demo@docuscan.ai')
-    return demo_user
+def _tokens(user):
+    refresh = RefreshToken.for_user(user)
+    return {'access': str(refresh.access_token), 'refresh': str(refresh), 'user': UserSerializer(user).data}
 
 
-def _get_user_document(pk, request):
-    """Retrieve document ensuring strict user ownership or unassigned demo fallback."""
-    from django.db.models import Q
-    if request.user and request.user.is_authenticated:
-        return get_object_or_404(Document, pk=pk, user=request.user)
-    demo_user = User.objects.filter(username='demo').first()
-    return get_object_or_404(Document, Q(user=demo_user) | Q(user__isnull=True), pk=pk)
+def purge_expired_guests(hours=None):
+    """Delete guest accounts (and their documents and files) older than the retention window."""
+    hours = hours or settings.GUEST_RETENTION_HOURS
+    cutoff = timezone.now() - timedelta(hours=hours)
+    expired = User.objects.filter(username__startswith=GUEST_PREFIX, date_joined__lt=cutoff)
+    count = 0
+    for user in expired.iterator():
+        for document in user.documents.all():
+            document.delete()  # per-object delete so the file clean-up signal runs
+        user.delete()
+        count += 1
+    return count
 
 
-class HealthCheckView(APIView):
+# ---------------------------------------------------------------------------
+# System
+# ---------------------------------------------------------------------------
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def health(request):
+    return Response({'status': 'healthy', 'service': 'docuscan-api'})
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def config_view(request):
+    """What this server can do; the upload page builds its options from this."""
+    codes = installed_languages() or ('en',)
+    return Response({
+        'engine': configured_engine_name(),
+        'languages': [{'code': code, 'label': LANGUAGE_LABELS.get(code, code)} for code in codes],
+        'max_upload_mb': MAX_FILE_SIZE // (1024 * 1024),
+        'max_pdf_pages': int(getattr(settings, 'OCR_MAX_PDF_PAGES', 10)),
+        'guest_retention_hours': settings.GUEST_RETENTION_HOURS,
+    })
+
+
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+
+class GuestSessionView(APIView):
+    """Create a throwaway account so visitors can try the app without signing up."""
     permission_classes = [AllowAny]
-
-    def get(self, request):
-        return Response({
-            "message": "DocuScan AI API is running",
-            "status": "healthy",
-            "version": "2.0.0",
-        })
-
-
-# ============================================================================
-# 1. AUTHENTICATION VIEWS
-# ============================================================================
-
-class UserRegisterView(APIView):
-    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'guest'
 
     def post(self, request):
-        serializer = UserRegisterSerializer(data=request.data)
+        purge_expired_guests()
+        user = User(username=f'{GUEST_PREFIX}{secrets.token_hex(5)}')
+        user.set_unusable_password()
+        user.save()
+        return Response(_tokens(user), status=status.HTTP_201_CREATED)
+
+
+class RegisterView(APIView):
+    """Sign up. A signed-in guest is converted in place, keeping their documents."""
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+    def post(self, request):
+        serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = serializer.save()
-        
-        refresh = RefreshToken.for_user(user)
-        return Response({
-            'user': UserSerializer(user).data,
-            'access': str(refresh.access_token),
-            'refresh': str(refresh),
-            'message': 'Account registered successfully.'
-        }, status=status.HTTP_201_CREATED)
+        data = serializer.validated_data
+        user = request.user if request.user.is_authenticated and request.user.username.startswith(GUEST_PREFIX) else User()
+        user.username = data['username']
+        user.email = data.get('email', '')
+        user.set_password(data['password'])
+        user.date_joined = timezone.now()
+        user.save()
+        return Response(_tokens(user), status=status.HTTP_201_CREATED)
 
 
-class UserProfileView(APIView):
+class LoginView(TokenObtainPairView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'auth'
+
+
+class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
         return Response(UserSerializer(request.user).data)
 
 
-# ============================================================================
-# 2. DOCUMENT MANAGEMENT & PROCESSING VIEWS
-# ============================================================================
+# ---------------------------------------------------------------------------
+# Documents
+# ---------------------------------------------------------------------------
 
-class DocumentUploadView(generics.CreateAPIView):
-    serializer_class = DocumentSerializers
-    parser_classes = [MultiPartParser, FormParser]
-    permission_classes = [AllowAny]  # Supports token auth or demo fallback
+def _user_documents(request):
+    return Document.objects.filter(user=request.user)
 
-    def perform_create(self, serializer):
-        user = _get_user_or_default(self.request)
-        languages = tuple(
-            lang.strip() for lang in serializer.validated_data.pop('ocr_languages', '').split(',') if lang.strip()
-        ) or None
-        serializer.validated_data.pop('ocr_mode', None)
-        
-        task_id = str(uuid.uuid4())
-        uploaded_file = serializer.validated_data.get('uploaded_file')
-        title = Path(uploaded_file.name).stem if uploaded_file else 'Document'
 
-        document = serializer.save(
-            user=user,
-            title=title,
-            status='processing',
-            job_id=task_id,
-            progress_stage='queued',
-            progress_percent=5,
-        )
-
-        # Dispatch asynchronous Celery task
-        # With CELERY_TASK_ALWAYS_EAGER=True, this executes synchronously in dev
-        # With Redis active, this runs in the background Celery worker pool
-        try:
-            process_document_task.delay(document.id, languages=languages)
-        except Exception as exc:
-            logger.warning(f"Could not dispatch Celery task asynchronously, running inline: {exc}")
-            from .services.document_processing import process_document
-            try:
-                process_document(document, languages=languages)
-            except Exception as inner_exc:
-                document.status = 'failed'
-                document.failure_reason = str(inner_exc)[:1000]
-                document.save(update_fields=['status', 'failure_reason', 'updated_at'])
+def _get_document(request, pk):
+    return get_object_or_404(_user_documents(request), pk=pk)
 
 
 class DocumentListView(generics.ListAPIView):
     serializer_class = DocumentListSerializer
-    permission_classes = [AllowAny]
 
     def get_queryset(self):
-        user = _get_user_or_default(self.request)
-        if self.request.user and self.request.user.is_authenticated:
-            qs = Document.objects.filter(user=self.request.user).order_by('-created_at')
-        else:
-            from django.db.models import Q
-            qs = Document.objects.filter(Q(user=user) | Q(user__isnull=True)).order_by('-created_at')
-        
-        # Passive recovery for orphaned processing documents whose polling stopped
-        from datetime import timedelta
-        from .tasks import get_active_tasks
-        active_ids = list(get_active_tasks().keys())
-        stale_cutoff = timezone.now() - timedelta(seconds=DocumentStatusView._STALE_PROCESSING_SECONDS)
-        stale_filter = qs.filter(status='processing', updated_at__lt=stale_cutoff)
-        if active_ids:
-            stale_filter = stale_filter.exclude(id__in=active_ids)
-        stale_filter.update(
-            status='failed',
-            progress_stage='failed',
-            failure_reason=(
-                'Processing was interrupted (likely a server restart or '
-                'memory limit). Click Reprocess to try again.'
-            ),
-            updated_at=timezone.now(),
+        queryset = _user_documents(self.request)
+        recover_stale(queryset)
+        params = self.request.query_params
+        search = params.get('search', '').strip()
+        if search:
+            queryset = queryset.filter(
+                Q(title__icontains=search) | Q(extracted_text__icontains=search) | Q(corrected_text__icontains=search)
+            )
+        if params.get('status') and params['status'] != 'all':
+            queryset = queryset.filter(status=params['status'])
+        if params.get('type') and params['type'] != 'all':
+            queryset = queryset.filter(document_type=params['type'])
+        return queryset.defer('ocr_results', 'pages_data', 'document_data', 'quality_metrics')
+
+
+class DocumentUploadView(APIView):
+    parser_classes = [MultiPartParser, FormParser]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'upload'
+
+    def post(self, request):
+        serializer = UploadSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        upload = serializer.validated_data['file']
+        document = Document.objects.create(
+            user=request.user,
+            title=default_title(upload.name),
+            original_filename=upload.name[:255],
+            uploaded_file=upload,
+            ocr_languages=serializer.validated_data['languages'],
         )
-
-        # Search filter
-        search_query = self.request.query_params.get('search', '').strip()
-        if search_query:
-            qs = qs.filter(extracted_text__icontains=search_query) | qs.filter(title__icontains=search_query)
-
-        # Status filter
-        doc_status = self.request.query_params.get('status')
-        if doc_status and doc_status != 'all':
-            qs = qs.filter(status=doc_status)
-
-        # Type filter
-        doc_type = self.request.query_params.get('document_type')
-        if doc_type and doc_type != 'all':
-            qs = qs.filter(document_type=doc_type)
-
-        return qs
+        start_job(document)
+        document.refresh_from_db()
+        return Response(DocumentDetailSerializer(document).data, status=status.HTTP_201_CREATED)
 
 
-class DocumentDetailView(generics.RetrieveDestroyAPIView):
-    serializer_class = DocumentSerializers
-    permission_classes = [AllowAny]
+class DocumentDetailView(generics.RetrieveUpdateDestroyAPIView):
+    serializer_class = DocumentDetailSerializer
+    http_method_names = ['get', 'patch', 'delete']
 
     def get_queryset(self):
-        if self.request.user and self.request.user.is_authenticated:
-            return Document.objects.filter(user=self.request.user)
-        user = _get_user_or_default(self.request)
-        from django.db.models import Q
-        return Document.objects.filter(Q(user=user) | Q(user__isnull=True))
+        return _user_documents(self.request)
+
+    def partial_update(self, request, *args, **kwargs):
+        document = self.get_object()
+        title = str(request.data.get('title', '')).strip()
+        if not title:
+            return Response({'title': ['Title cannot be empty.']}, status=status.HTTP_400_BAD_REQUEST)
+        document.title = title[:255]
+        document.save(update_fields=['title', 'updated_at'])
+        return Response(DocumentDetailSerializer(document).data)
 
 
-class DocumentStatusView(APIView):
-    """Live processing job telemetry endpoint for frontend polling."""
-    permission_classes = [AllowAny]
+@api_view(['GET'])
+def document_status(request, pk):
+    queryset = _user_documents(request).filter(pk=pk)
+    recover_stale(queryset)
+    document = get_object_or_404(queryset)
+    return Response(DocumentStatusSerializer(document).data)
 
-    # Jobs stuck in 'processing' longer than this have been interrupted (server
-    # restart, OOM kill, etc.) and will never complete on their own.
-    # This threshold must be lower than the frontend polling timeout (120 s) so
-    # that stale detection fires while the browser is still polling and the user
-    # receives an actionable 'failed' status rather than a silent UI timeout.
-    _STALE_PROCESSING_SECONDS = 110
 
-    def get(self, request, pk):
-        document = _get_user_document(pk, request)
+@api_view(['GET'])
+def document_stats(request):
+    queryset = _user_documents(request)
+    recover_stale(queryset)
+    counts = dict(queryset.values_list('status').annotate(n=Count('id')))
+    completed = queryset.filter(status='completed')
+    aggregates = completed.aggregate(
+        confidence=Avg('average_confidence'), seconds=Avg('processing_duration'), pages=Sum('page_count'),
+    )
+    return Response({
+        'total': sum(counts.values()),
+        'completed': counts.get('completed', 0),
+        'processing': counts.get('processing', 0) + counts.get('queued', 0),
+        'failed': counts.get('failed', 0),
+        'pages_processed': aggregates['pages'] or 0,
+        'average_confidence': round(aggregates['confidence'], 4) if aggregates['confidence'] is not None else None,
+        'average_seconds': round(aggregates['seconds'], 2) if aggregates['seconds'] is not None else None,
+        'by_type': dict(completed.values_list('document_type').annotate(n=Count('id'))),
+    })
 
-        # Stale detection: only operates on orphaned processing documents.
-        # Documents actively queued or running in this process are protected.
-        if document.status == 'processing':
-            from .tasks import is_document_active
-            if is_document_active(document.id):
-                # Actively executing or waiting for OCR semaphore in memory.
-                # Must NEVER be marked stale while alive.
-                return Response(DocumentStatusSerializer(document).data)
 
-            age = (timezone.now() - document.updated_at).total_seconds()
-            if age > self._STALE_PROCESSING_SECONDS:
-                updated_count = Document.objects.filter(
-                    pk=document.pk,
-                    status='processing',
-                ).update(
-                    status='failed',
-                    progress_stage='failed',
-                    failure_reason=(
-                        'Processing was interrupted (likely a server restart or '
-                        'memory limit). Click Reprocess to try again.'
-                    ),
-                    updated_at=timezone.now(),
-                )
-                if updated_count > 0:
-                    document.refresh_from_db()
+class ReprocessView(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'upload'
 
+    def post(self, request, pk):
+        document = _get_document(request, pk)
+        serializer = ReprocessSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data.get('languages'):
+            document.ocr_languages = serializer.validated_data['languages']
+            document.save(update_fields=['ocr_languages', 'updated_at'])
+        start_job(document)
+        document.refresh_from_db()
         return Response(DocumentStatusSerializer(document).data)
 
 
-# ============================================================================
-# 3. EXPORT & CORRECTION VIEWS
-# ============================================================================
-
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def document_export_view(request, pk):
-    document = _get_user_document(pk, request)
-    user = _get_user_or_default(request)
-    
-    request_serializer = ExportRequestSerializer(data=request.data)
-    request_serializer.is_valid(raise_exception=True)
-    try:
-        export = create_export(
-            document,
-            export_format=request_serializer.validated_data['format'],
-            reconstruction_mode=request_serializer.validated_data['reconstruction_mode'],
-        )
-        if user and user.is_authenticated:
-            export.user = user
-            export.save(update_fields=['user'])
-    except ValueError as exc:
-        return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
-        
-    return Response(DocumentExportSerializer(export, context={'request': request}).data, status=status.HTTP_201_CREATED)
+@api_view(['PUT'])
+def document_text(request, pk):
+    document = _get_document(request, pk)
+    if document.status != 'completed':
+        return Response({'detail': 'The document is still being processed.'}, status=status.HTTP_409_CONFLICT)
+    serializer = CorrectionSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    save_text(document, serializer.validated_data['text'])
+    return Response(DocumentDetailSerializer(document).data)
 
 
 @api_view(['PATCH'])
-@permission_classes([AllowAny])
-def document_correction_view(request, pk):
-    document = _get_user_document(pk, request)
-    
-    correction = DocumentCorrectionSerializer(data=request.data)
-    correction.is_valid(raise_exception=True)
+def document_fields(request, pk):
+    document = _get_document(request, pk)
+    serializer = FieldsSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
     try:
-        document = apply_human_correction(document, **correction.validated_data)
+        verify_fields(document, serializer.validated_data['fields'])
     except ValueError as exc:
         return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        
-    return Response(DocumentSerializers(document, context={'request': request}).data)
+    return Response(DocumentDetailSerializer(document).data)
 
 
 @api_view(['POST'])
-@permission_classes([AllowAny])
-def document_reprocess_view(request, pk):
-    """Re-triggers OCR processing on an existing document."""
-    document = _get_user_document(pk, request)
-    new_job_id = str(uuid.uuid4())
-    document.job_id = new_job_id
-    document.status = 'processing'
-    document.progress_stage = 'reprocessing'
-    document.progress_percent = 10
-    document.failure_reason = ''
-    document.save(update_fields=['job_id', 'status', 'progress_stage', 'progress_percent', 'failure_reason', 'updated_at'])
-
-    try:
-        process_document_task.delay(document.id)
-    except Exception as exc:
-        logger.warning(f"Could not dispatch async reprocess, running inline: {exc}")
-        from .services.document_processing import process_document
-        try:
-            process_document(document)
-        except Exception as inner_exc:
-            document.status = 'failed'
-            document.failure_reason = str(inner_exc)[:1000]
-            document.save(update_fields=['status', 'failure_reason', 'updated_at'])
-            return Response({'detail': str(inner_exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-    return Response(DocumentStatusSerializer(document).data, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def document_autocorrect_view(request, pk):
-    """Clean OCR artifacts and apply dictionary-guided spell correction to document text."""
-    document = _get_user_document(pk, request)
-    raw_text = request.data.get('text')
-    if raw_text is None:
-        raw_text = document.corrected_text or document.extracted_text or ''
-    
-    from .services.ocr_cleanup import autocorrect_text
-    corrected_text, changes = autocorrect_text(raw_text)
-    
-    return Response({
-        'original_text': raw_text,
-        'corrected_text': corrected_text,
-        'changes_count': len(changes),
-        'changes': changes,
-    }, status=status.HTTP_200_OK)
-
-
-
-# ============================================================================
-# 4. DOCUMENT Q&A (RAG) & SECURE FILE ACCESS
-# ============================================================================
-
-@api_view(['POST'])
-@permission_classes([AllowAny])
-def document_qa_view(request, pk):
-    """Natural language question answering grounded in document OCR text."""
-    document = _get_user_document(pk, request)
-
-    serializer = QuestionAnsweringSerializer(data=request.data)
+def document_autocorrect(request, pk):
+    _get_document(request, pk)
+    serializer = AutocorrectSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    
+    corrected, changes = autocorrect_text(serializer.validated_data['text'])
+    return Response({'text': corrected, 'changes': changes})
+
+
+@api_view(['POST'])
+def document_export(request, pk):
+    document = _get_document(request, pk)
+    serializer = ExportSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
     try:
-        answer_result = answer_document_question(document, serializer.validated_data['question'])
-        return Response(answer_result, status=status.HTTP_200_OK)
-    except Exception as exc:
-        logger.exception(f"Error answering question on document {pk}: {exc}")
-        return Response({'detail': str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        content, filename, content_type = export_document(
+            document, serializer.validated_data['format'], serializer.validated_data['mode'],
+        )
+    except FileNotFoundError as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_410_GONE)
+    except ExportError as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+    response = HttpResponse(content, content_type=content_type)
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    response['Access-Control-Expose-Headers'] = 'Content-Disposition'
+    return response
 
 
 @api_view(['GET'])
-@permission_classes([AllowAny])
-def document_file_download_view(request, pk, file_type):
-    """
-    Secure authenticated media delivery. Ensures only the owner can access
-    the original or processed scans.
-    """
-    document = _get_user_document(pk, request)
-
+def document_file(request, pk, kind):
+    """Original upload or enhanced page image, only for the document's owner."""
+    document = _get_document(request, pk)
+    field = {'original': document.uploaded_file, 'preview': document.processed_file}.get(kind)
+    if not field:
+        raise Http404('File not found.')
     try:
-        if file_type == 'uploaded' and document.uploaded_file:
-            file_handle = document.uploaded_file.open('rb')
-            content_type = 'application/pdf' if document.uploaded_file.name.lower().endswith('.pdf') else 'image/png'
-            return FileResponse(file_handle, content_type=content_type)
-        elif file_type == 'processed' and document.processed_file:
-            file_handle = document.processed_file.open('rb')
-            return FileResponse(file_handle, content_type='image/png')
-    except (FileNotFoundError, ValueError, OSError):
-        raise Http404("Source file is not available on storage.")
-
-    raise Http404("Requested file does not exist.")
-
-
-@api_view(['GET'])
-@permission_classes([AllowAny])
-def benchmark_report_view(request):
-    """API endpoint to inspect OCR model evaluation results."""
-    from .services.ocr_evaluation import benchmark_easyocr_variants
-    from .models import Document
-    import json
-    from django.conf import settings
-    
-    results_dir = Path(settings.BASE_DIR) / 'documents' / 'evaluation' / 'results'
-    manifest_file = Path(settings.BASE_DIR) / 'documents' / 'evaluation' / 'dataset' / 'dataset_manifest.json'
-    
-    manifest_data = {}
-    if manifest_file.exists():
-        try:
-            manifest_data = json.loads(manifest_file.read_text(encoding='utf-8'))
-        except Exception:
-            pass
-
-    return Response({
-        'status': 'available',
-        'benchmark_dataset': manifest_data,
-        'evaluation_metrics': ['CER (Character Error Rate)', 'WER (Word Error Rate)', 'Exact Match', 'Field F1'],
-        'models_registered': ['EasyOCR 1.7.2', 'PaddleOCR PP-OCRv5', 'Microsoft TrOCR'],
-    })
+        handle = field.open('rb')
+    except (FileNotFoundError, OSError, ValueError):
+        raise Http404('The file is no longer in storage.')
+    content_type = mimetypes.guess_type(field.name)[0] or 'application/octet-stream'
+    response = FileResponse(handle, content_type=content_type)
+    response['Cache-Control'] = 'private, max-age=3600'
+    return response

@@ -1,34 +1,44 @@
-"""
-Django settings for DocuScan AI backend.
+"""Django settings for DocuScan AI.
+
+Everything deployment-specific comes from environment variables; see
+``.env.example`` at the repository root for the full list.
 """
 
 import os
+import sys
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
+from django.core.exceptions import ImproperlyConfigured
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST_DIR = BASE_DIR.parent / 'dist'
 
-SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'unsafe-development-key-change-me')
-DEBUG = os.environ.get('DJANGO_DEBUG', 'true').lower() == 'true'
 
-allowed_hosts_raw = os.environ.get('DJANGO_ALLOWED_HOSTS', '*')
-if allowed_hosts_raw.strip() == '*':
-    ALLOWED_HOSTS = ['*']
-else:
-    ALLOWED_HOSTS = [h.strip() for h in allowed_hosts_raw.split(',') if h.strip()]
+def env_bool(name, default=False):
+    return os.environ.get(name, str(default)).strip().lower() in {'1', 'true', 'yes', 'on'}
 
-# Render internal health checks probe localhost/127.0.0.1. Ensure local probes never fail with 400 DisallowedHost.
-for default_host in ['localhost', '127.0.0.1', '0.0.0.0', 'testserver', '.onrender.com']:
-    if default_host not in ALLOWED_HOSTS and '*' not in ALLOWED_HOSTS:
-        ALLOWED_HOSTS.append(default_host)
 
-render_host = os.environ.get('RENDER_EXTERNAL_HOSTNAME')
-if render_host and render_host not in ALLOWED_HOSTS and '*' not in ALLOWED_HOSTS:
-    ALLOWED_HOSTS.append(render_host)
+def env_list(name, default=''):
+    return [item.strip() for item in os.environ.get(name, default).split(',') if item.strip()]
 
-# Application definition
+
+TESTING = 'test' in sys.argv
+
+# Render sets RENDER=true; anything deployed defaults to production mode.
+DEBUG = env_bool('DJANGO_DEBUG', default=not os.environ.get('RENDER'))
+
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
+if not SECRET_KEY:
+    if not DEBUG and not TESTING:
+        raise ImproperlyConfigured('Set DJANGO_SECRET_KEY in production.')
+    SECRET_KEY = 'dev-only-insecure-key-do-not-use-in-production'
+
+ALLOWED_HOSTS = env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,0.0.0.0,testserver')
+if os.environ.get('RENDER_EXTERNAL_HOSTNAME'):
+    ALLOWED_HOSTS.append(os.environ['RENDER_EXTERNAL_HOSTNAME'])
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -38,14 +48,13 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'corsheaders',
     'rest_framework',
-    'rest_framework_simplejwt',
     'documents',
 ]
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',   # Serves React assets via Gunicorn
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -56,146 +65,35 @@ MIDDLEWARE = [
 
 ROOT_URLCONF = 'config.urls'
 
-TEMPLATES = [
-    {
-        'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [FRONTEND_DIST_DIR],
-        'APP_DIRS': True,
-        'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
-            ],
-        },
-    },
-]
+TEMPLATES = [{
+    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+    'DIRS': [FRONTEND_DIST_DIR],
+    'APP_DIRS': True,
+    'OPTIONS': {'context_processors': [
+        'django.template.context_processors.request',
+        'django.contrib.auth.context_processors.auth',
+        'django.contrib.messages.context_processors.messages',
+    ]},
+}]
 
 WSGI_APPLICATION = 'config.wsgi.application'
 
-# Database
-# Supports SQLite locally, and PostgreSQL (e.g. Neon Serverless Postgres) via DATABASE_URL in production
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-    }
-}
-
-database_url = os.environ.get('DATABASE_URL')
-if database_url:
-    import urllib.parse
-    # Normalize postgres:// to postgresql:// for psycopg
-    if database_url.startswith('postgres://'):
-        database_url = database_url.replace('postgres://', 'postgresql://', 1)
-    db_url = urllib.parse.urlparse(database_url)
-    query_params = urllib.parse.parse_qs(db_url.query)
-
-    db_options = {}
-    if 'sslmode' in query_params:
-        db_options['sslmode'] = query_params['sslmode'][0]
-    elif not DEBUG or 'neon.tech' in (db_url.hostname or ''):
-        db_options['sslmode'] = 'require'
-
+# --- Database: SQLite locally, Postgres (e.g. Neon free tier) via DATABASE_URL
+DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': BASE_DIR / 'db.sqlite3'}}
+if os.environ.get('DATABASE_URL'):
+    url = urlparse(os.environ['DATABASE_URL'])
+    query = parse_qs(url.query)
     DATABASES['default'] = {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': urllib.parse.unquote(db_url.path.lstrip('/')),
-        'USER': urllib.parse.unquote(db_url.username or ''),
-        'PASSWORD': urllib.parse.unquote(db_url.password or ''),
-        'HOST': db_url.hostname,
-        'PORT': db_url.port or 5432,
+        'NAME': unquote(url.path.lstrip('/')),
+        'USER': unquote(url.username or ''),
+        'PASSWORD': unquote(url.password or ''),
+        'HOST': url.hostname,
+        'PORT': url.port or 5432,
         'CONN_MAX_AGE': int(os.environ.get('DB_CONN_MAX_AGE', '0')),
+        'OPTIONS': {'sslmode': query.get('sslmode', ['require' if not DEBUG else 'prefer'])[0]},
     }
-    if db_options:
-        DATABASES['default']['OPTIONS'] = db_options
 
-# Django REST Framework
-REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
-        'rest_framework.authentication.SessionAuthentication',
-    ),
-    'DEFAULT_PERMISSION_CLASSES': (
-        'rest_framework.permissions.IsAuthenticated',
-    ),
-    'DEFAULT_PARSER_CLASSES': (
-        'rest_framework.parsers.JSONParser',
-        'rest_framework.parsers.FormParser',
-        'rest_framework.parsers.MultiPartParser',
-    ),
-    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
-    'PAGE_SIZE': 25,
-}
-
-# SimpleJWT configuration
-SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(days=1),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=14),
-    'ROTATE_REFRESH_TOKENS': True,
-    'BLACKLIST_AFTER_ROTATION': False,
-    'AUTH_HEADER_TYPES': ('Bearer',),
-    'SIGNING_KEY': SECRET_KEY,
-}
-
-# Celery Configuration
-CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0')
-CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://127.0.0.1:6379/0')
-# Read both CELERY_TASK_ALWAYS_EAGER and legacy CELERY_ALWAYS_EAGER
-CELERY_TASK_ALWAYS_EAGER = os.environ.get('CELERY_TASK_ALWAYS_EAGER', os.environ.get('CELERY_ALWAYS_EAGER', 'true')).lower() == 'true'
-CELERY_ALWAYS_EAGER = CELERY_TASK_ALWAYS_EAGER
-CELERY_TASK_EAGER_PROPAGATES = True
-CELERY_ACCEPT_CONTENT = ['json']
-CELERY_TASK_SERIALIZER = 'json'
-CELERY_RESULT_SERIALIZER = 'json'
-CELERY_TIMEZONE = 'UTC'
-CELERY_TASK_TIME_LIMIT = 300
-
-# CORS settings — restricted for production security
-CORS_ALLOW_ALL_ORIGINS = False
-CORS_ALLOW_CREDENTIALS = False
-
-# Default development origins — production URL also listed as a fallback
-# (the env var CORS_ALLOWED_ORIGINS on Render is the authoritative production value)
-CORS_ALLOWED_ORIGINS = [
-    'https://docu-scan-ai-sigma.vercel.app',
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    'http://localhost:8000',
-    'http://127.0.0.1:8000',
-]
-
-# Allow any custom origins specified in the environment (e.g. production Vercel frontend URL)
-custom_cors_origins = os.environ.get('CORS_ALLOWED_ORIGINS', '')
-if custom_cors_origins:
-    for origin in custom_cors_origins.split(','):
-        origin = origin.strip()
-        if origin and origin not in CORS_ALLOWED_ORIGINS:
-            CORS_ALLOWED_ORIGINS.append(origin)
-
-# Allow Vercel production and preview deployment URLs for this project only.
-# Rejects all other *.vercel.app domains.
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https://docu-scan-ai-sigma(-[a-zA-Z0-9_-]+)?\.vercel\.app$",
-]
-
-# CSRF trusted origins for web forms / admin / cross-origin requests
-CSRF_TRUSTED_ORIGINS = [
-    'https://docu-scan-ai-sigma.vercel.app',
-    'https://*.onrender.com',
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-]
-if custom_cors_origins:
-    for origin in custom_cors_origins.split(','):
-        origin = origin.strip()
-        if origin and origin not in CSRF_TRUSTED_ORIGINS:
-            CSRF_TRUSTED_ORIGINS.append(origin)
-
-# Password validation
 AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
     {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator', 'OPTIONS': {'min_length': 8}},
@@ -203,72 +101,99 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
 ]
 
-# Internationalization
+# --- API
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': ('rest_framework_simplejwt.authentication.JWTAuthentication',),
+    'DEFAULT_PERMISSION_CLASSES': ('rest_framework.permissions.IsAuthenticated',),
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'PAGE_SIZE': 20,
+    'DEFAULT_THROTTLE_RATES': {
+        'guest': os.environ.get('THROTTLE_GUEST', '30/hour'),
+        'auth': os.environ.get('THROTTLE_AUTH', '30/hour'),
+        'upload': os.environ.get('THROTTLE_UPLOAD', '60/hour'),
+    },
+}
+if TESTING:
+    REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'] = {scope: '10000/hour' for scope in ('guest', 'auth', 'upload')}
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(hours=12),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=14),
+    'AUTH_HEADER_TYPES': ('Bearer',),
+}
+
+# --- CORS: the Vercel frontend calls this API from another origin
+CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:5173,http://127.0.0.1:5173')
+CORS_ALLOWED_ORIGIN_REGEXES = env_list('CORS_ALLOWED_ORIGIN_REGEXES')  # e.g. Vercel preview URLs
+CORS_EXPOSE_HEADERS = ['Content-Disposition']
+CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS') or [o for o in CORS_ALLOWED_ORIGINS if o.startswith('http')]
+
+# --- OCR and background jobs
+OCR_WORKERS = int(os.environ.get('OCR_WORKERS', '1'))
+OCR_MAX_PDF_PAGES = int(os.environ.get('OCR_MAX_PDF_PAGES', '10'))
+OCR_RUN_INLINE = TESTING or env_bool('OCR_RUN_INLINE')
+USE_CELERY = env_bool('USE_CELERY')
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://127.0.0.1:6379/0')
+CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', CELERY_BROKER_URL)
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_TIME_LIMIT = 600
+GUEST_RETENTION_HOURS = int(os.environ.get('GUEST_RETENTION_HOURS', '24'))
+
+# --- Files
+STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+# The built React app (dist/) is served from the site root by WhiteNoise.
+WHITENOISE_ROOT = FRONTEND_DIST_DIR if FRONTEND_DIST_DIR.exists() else None
+WHITENOISE_INDEX_FILE = True
+MEDIA_URL = '/media/'
+MEDIA_ROOT = Path(os.environ.get('MEDIA_ROOT', BASE_DIR / 'media'))
+DATA_UPLOAD_MAX_MEMORY_SIZE = 20 * 1024 * 1024
+FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024  # larger uploads stream to a temp file
+
+# Object storage (Cloudflare R2 / S3) is opt-in. Uploads then survive restarts
+# of an ephemeral free-tier container.
+USE_S3_STORAGE = env_bool('USE_S3_STORAGE')
+if USE_S3_STORAGE:
+    INSTALLED_APPS.append('storages')
+    AWS_ACCESS_KEY_ID = os.environ.get('S3_ACCESS_KEY_ID') or os.environ.get('AWS_ACCESS_KEY_ID')
+    AWS_SECRET_ACCESS_KEY = os.environ.get('S3_SECRET_ACCESS_KEY') or os.environ.get('AWS_SECRET_ACCESS_KEY')
+    AWS_STORAGE_BUCKET_NAME = os.environ.get('S3_BUCKET_NAME', 'docuscan-media')
+    AWS_S3_ENDPOINT_URL = os.environ.get('S3_ENDPOINT_URL')  # R2: https://<account>.r2.cloudflarestorage.com
+    AWS_S3_REGION_NAME = os.environ.get('S3_REGION', 'auto')
+    AWS_S3_SIGNATURE_VERSION = 's3v4'
+    AWS_DEFAULT_ACL = None
+    AWS_S3_FILE_OVERWRITE = False
+    DEFAULT_FILE_BACKEND = 'storages.backends.s3.S3Storage'
+else:
+    DEFAULT_FILE_BACKEND = 'django.core.files.storage.FileSystemStorage'
+
+STORAGES = {
+    'default': {'BACKEND': DEFAULT_FILE_BACKEND},
+    'staticfiles': {'BACKEND': (
+        'django.contrib.staticfiles.storage.StaticFilesStorage' if TESTING
+        else 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+    )},
+}
+
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-# Static & Media files
-STATIC_URL = 'static/'
-STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_DIRS = [FRONTEND_DIST_DIR / 'assets'] if (FRONTEND_DIST_DIR / 'assets').exists() else []
-
-MEDIA_URL = '/media/'
-MEDIA_ROOT = BASE_DIR / 'media'
-
-# Persistent Object Storage (Cloudflare R2 / AWS S3)
-# When configured, uploaded documents and generated files persist across Render restarts for $0
-USE_S3_STORAGE = (
-    os.environ.get('USE_S3_STORAGE', 'false').lower() == 'true'
-    or bool(os.environ.get('AWS_ACCESS_KEY_ID'))
-    or bool(os.environ.get('R2_ACCESS_KEY_ID'))
-)
-
-if USE_S3_STORAGE:
-    if 'storages' not in INSTALLED_APPS:
-        INSTALLED_APPS.append('storages')
-    AWS_ACCESS_KEY_ID = os.environ.get('R2_ACCESS_KEY_ID', os.environ.get('AWS_ACCESS_KEY_ID'))
-    AWS_SECRET_ACCESS_KEY = os.environ.get('R2_SECRET_ACCESS_KEY', os.environ.get('AWS_SECRET_ACCESS_KEY'))
-    AWS_STORAGE_BUCKET_NAME = os.environ.get('R2_BUCKET_NAME', os.environ.get('AWS_STORAGE_BUCKET_NAME', 'docuscan-media'))
-    AWS_S3_ENDPOINT_URL = os.environ.get('R2_ENDPOINT_URL', os.environ.get('AWS_S3_ENDPOINT_URL'))
-    AWS_S3_REGION_NAME = os.environ.get('AWS_S3_REGION_NAME', 'auto')
-    AWS_S3_SIGNATURE_VERSION = 's3v4'
-    AWS_DEFAULT_ACL = None
-    AWS_S3_FILE_OVERWRITE = False
-    AWS_QUERYSTRING_AUTH = True
-    AWS_QUERYSTRING_EXPIRE = 3600
-    STORAGES = {
-        'default': {
-            'BACKEND': 'storages.backends.s3.S3Storage',
-        },
-        'staticfiles': {
-            'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage',
-        },
-    }
-else:
-    STORAGES = {
-        'default': {
-            'BACKEND': 'django.core.files.storage.FileSystemStorage',
-        },
-        'staticfiles': {
-            'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage',
-        },
-    }
-
-# Ensure local directories exist (fallback when not using S3)
-os.makedirs(MEDIA_ROOT / 'documents', exist_ok=True)
-os.makedirs(MEDIA_ROOT / 'processed_documents', exist_ok=True)
-os.makedirs(MEDIA_ROOT / 'exports', exist_ok=True)
-
-# Production security and upload constraints
-DATA_UPLOAD_MAX_MEMORY_SIZE = 52428800  # 50 MB
-FILE_UPLOAD_MAX_MEMORY_SIZE = 52428800  # 50 MB
+# --- Security
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
 if not DEBUG:
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
-    SECURE_BROWSER_XSS_FILTER = True
-    SECURE_CONTENT_TYPE_NOSNIFF = True
-    X_FRAME_OPTIONS = 'DENY'
+    SECURE_HSTS_SECONDS = 60 * 60 * 24 * 30
 
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'root': {'handlers': ['console'], 'level': os.environ.get('LOG_LEVEL', 'INFO')},
+}

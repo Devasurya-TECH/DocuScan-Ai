@@ -1,49 +1,79 @@
-"""
-Multi-page PDF document ingestion service using pypdf.
-Extracts pages, text blocks, embedded images, and page-level metadata.
+"""PDF pages: use the embedded text layer when there is one, render otherwise.
+
+Digital PDFs (exported from Word, invoices from billing systems) already
+contain text, so OCR would only add errors. Scanned PDFs are just images
+inside a PDF wrapper; those pages are rendered with PDFium and sent through
+the same OCR pipeline as photos.
 """
 
-import os
-from pathlib import Path
-from pypdf import PdfReader
-from PIL import Image
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
 import numpy as np
 
-
-def is_pdf(file_path):
-    return str(file_path).lower().endswith('.pdf')
+MIN_TEXT_LAYER_CHARS = 25  # fewer real characters than this => treat as scanned
 
 
-def extract_pdf_data(file_path):
-    """
-    Reads a multi-page PDF document, extracting page text and embedded images.
-    Returns:
-        total_pages (int), pages_data (list of dicts)
-    """
-    reader = PdfReader(str(file_path))
-    total_pages = len(reader.pages)
-    pages = []
+@dataclass
+class PdfPage:
+    number: int                 # 1-based
+    width_pt: float
+    height_pt: float
+    rotation: int
+    text: str                   # embedded text ('' for scanned pages)
 
-    for index, page in enumerate(reader.pages):
-        page_text = page.extract_text() or ''
-        images_found = []
-        
-        # Extract embedded images on this page if present
+    @property
+    def has_text_layer(self):
+        return sum(1 for ch in self.text if not ch.isspace()) >= MIN_TEXT_LAYER_CHARS
+
+
+def open_pdf(data: bytes):
+    import pypdfium2 as pdfium
+    try:
+        return pdfium.PdfDocument(data)
+    except pdfium.PdfiumError as exc:
+        message = str(exc).lower()
+        if 'password' in message:
+            raise ValueError('This PDF is password-protected. Remove the password and upload it again.') from exc
+        raise ValueError('The PDF could not be opened; it may be damaged.') from exc
+
+
+def read_page(pdf, index: int) -> PdfPage:
+    page = pdf[index]
+    try:
+        width, height = page.get_size()
+        textpage = page.get_textpage()
         try:
-            for img_idx, img_obj in enumerate(page.images):
-                img_name = f'page_{index + 1}_img_{img_idx + 1}.png'
-                images_found.append({
-                    'name': img_name,
-                    'data': img_obj.data,
-                })
-        except Exception:
-            pass
+            text = textpage.get_text_bounded() or ''
+        finally:
+            textpage.close()
+        return PdfPage(index + 1, float(width), float(height), int(page.get_rotation() or 0), _tidy(text))
+    finally:
+        page.close()
 
-        pages.append({
-            'page_number': index + 1,
-            'text': page_text,
-            'image_count': len(images_found),
-            'has_embedded_images': len(images_found) > 0,
-        })
 
-    return total_pages, pages
+def render_page(pdf, index: int, max_dim: int) -> tuple[np.ndarray, float]:
+    """Render a page to BGR pixels; returns (image, pixels-per-point scale)."""
+    page = pdf[index]
+    try:
+        width, height = page.get_size()
+        scale = max_dim / max(width, height)
+        pil = page.render(scale=scale).to_pil().convert('RGB')
+        return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR), scale
+    finally:
+        page.close()
+
+
+def _tidy(text: str) -> str:
+    lines = [line.rstrip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')]
+    out, blank = [], False
+    for line in lines:
+        if line.strip():
+            out.append(line)
+            blank = False
+        elif not blank and out:
+            out.append('')
+            blank = True
+    return '\n'.join(out).strip()
