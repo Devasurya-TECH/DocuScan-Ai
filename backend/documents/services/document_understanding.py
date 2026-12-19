@@ -8,7 +8,14 @@ enough for receipts and invoices with a clear "TOTAL" line.
 
 import re
 
-_AMOUNT = r'(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})(?!\d)'
+# 1,234.56 / 1234.56 / 30,51 (OCR often reads a decimal point as a comma)
+_AMOUNT = r'(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)[.,]\d{2})(?![\d,])'
+
+
+def _parse_amount(raw):
+    if raw[-3] == ',':
+        return float(raw[:-3].replace(',', '').replace('.', '') + '.' + raw[-2:])
+    return float(raw.replace(',', ''))
 MONEY_PATTERN = re.compile(r'(?P<currency>[$€£₹]|USD|EUR|GBP|INR|Rs\.?)\s?' + _AMOUNT, re.IGNORECASE)
 BARE_AMOUNT_PATTERN = re.compile(r'(?<![\d.,])' + _AMOUNT)
 
@@ -54,7 +61,7 @@ def _line_money(line):
         return None
     currency = match.groupdict().get('currency')
     return {
-        'amount': float(match.group('amount').replace(',', '')),
+        'amount': _parse_amount(match.group('amount')),
         'currency': currency.strip() if currency else None,
         'source_line_id': line['id'],
         'confidence': line['confidence'],

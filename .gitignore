@@ -1,22 +1,26 @@
-# JavaScript dependencies and build output
+# JavaScript
 node_modules/
 dist/
 
-# Python environments, caches, and local Django state
+# Python
 .venv/
+venv/
 __pycache__/
 *.py[cod]
+
+# Local Django state
 *.sqlite3
+backend/media/
+backend/staticfiles/
 
-# Runtime files and generated evaluation output
-tmp/
-media/
-backend/documents/evaluation/results/
-
-# Local configuration and editor artifacts
+# Local configuration
 .env
 .env.*
 !.env.example
+
+# Editors and OS
 *.log
 *.swp
 .DS_Store
+.idea/
+.vscode/
