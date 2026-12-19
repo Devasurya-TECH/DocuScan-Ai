@@ -1,64 +1,39 @@
-# Printed-document OCR benchmark
+# OCR evaluation set
 
-This is DocuScan AI's evidence set for improving OCR. It is deliberately
-separate from upload-time processing: a preprocessing change is only an
-improvement when it lowers CER/WER on the untouched holdout images.
+Images with hand-checked transcriptions, used to measure every change to the pipeline.
 
-## Target corpus
-
-| Category | Development | Holdout | Total |
-| --- | ---: | ---: | ---: |
-| `retail_receipts` | 7 | 3 | 10 |
-| `invoices_bills` | 7 | 3 | 10 |
-| `printed_forms` | 7 | 3 | 10 |
-| `printed_pages` | 7 | 3 | 10 |
-| **Total** | **28** | **12** | **40** |
-
-Place each source image in `dataset/<category>/images/` and a manually checked
-UTF-8 transcription with the same basename in `ground_truth/`.
-
-```text
-dataset/retail_receipts/
-  images/receipt_001.jpg
-  ground_truth/receipt_001.txt
+```
+dataset/<category>/images/<name>.jpg|png
+dataset/<category>/ground_truth/<name>.txt
 ```
 
-The transcription must reproduce visible text, meaningful line breaks,
-punctuation, quantities, dates, and currency. It must not be copied from an
-OCR result without a person checking it against the source image. Redact or
-use consented documents only.
+Run from `backend/`:
 
-## Manifest
-
-After verifying a pair, add it to `dataset_manifest.json`:
-
-```json
-{
-  "id": "receipt_001",
-  "category": "retail_receipts",
-  "split": "development"
-}
+```bash
+python manage.py evaluate_ocr                 # current settings
+python manage.py evaluate_ocr --max-dim 1280  # compare a setting
+python manage.py evaluate_ocr --json out.json # keep per-sample results
 ```
 
-Use exactly 7 development and 3 holdout examples per category. Never tune a
-strategy using a holdout image.
+## Metrics
 
-## Running the benchmark
+- **CER**: character edit distance divided by the reference length, after collapsing whitespace and lower-casing. Sensitive to reading order.
+- **WER**: the same at word level.
+- **F1**: bag-of-words F1 on alphanumeric tokens. Ignores order, which matters for receipts where the order of "item" and "price" columns is ambiguous.
 
-From `C:\DocuScan AI`:
+OCR confidence is never used as an accuracy measure; it is the model's opinion of itself.
 
-```powershell
-.\.venv\Scripts\python.exe .\backend\manage.py benchmark_ocr --split development
-.\.venv\Scripts\python.exe .\backend\manage.py benchmark_ocr --split holdout
-```
+## Current samples
 
-The runner validates every manifest pair and writes JSON results under
-`evaluation/results/`. It reports per-sample and per-category CER, WER,
-processing time, detection count, and average confidence for each strategy.
+| Category | Samples | Source |
+| --- | --- | --- |
+| `invoices_bills` | 6 receipts and invoices: clean, tilted, low light, wrinkled, long, shot at an angle | Phone-style photos |
+| `printed_pages` | Typed letter, two-column article, dense A4 page | Rendered with Pillow, then warped, shaded and noised to look like photos |
 
-Confidence helps select a candidate but is not accuracy. Only CER/WER against
-these verified labels can establish an improvement.
+Ground truth follows the visible text line by line in natural reading order. If an image and its text disagree, fix
+the text by looking at the image, never by copying OCR output.
 
-`handwritten_notes/` remains available for a later, separately reported
-handwriting benchmark; it is intentionally excluded from this printed-first
-milestone.
+## Known weakness of this set
+
+All nine images were used while tuning the pipeline, so results are optimistic. Before changing a default, add new
+images that were not used for tuning (a held-out split) and compare on those.

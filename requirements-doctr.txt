@@ -1,0 +1,3 @@
+# Optional deep-learning OCR engine (needs ~1 GB RAM). Then set OCR_ENGINE=doctr.
+-r requirements.txt
+python-doctr[torch]>=0.10

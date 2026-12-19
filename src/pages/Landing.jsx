@@ -1,219 +1,210 @@
-import {
-  ArrowRight,
-  Download,
-  FileSearch,
-  FileScan,
-  FileText,
-  LogIn,
-  Sparkles,
-  UploadCloud,
-  UserPlus,
-} from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Github, Loader2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
+import benchmark from '../assets/benchmark.json'
+import demo from '../assets/demo-receipt.json'
+import Logo from '../components/Logo'
+import OcrOverlay, { REVIEW_THRESHOLD } from '../components/OcrOverlay'
+import api, { errorMessage } from '../lib/api'
+import { useAuth } from '../lib/auth'
 
-const FEATURES = [
-  {
-    icon: UploadCloud,
-    title: 'Upload',
-    desc: 'Drop any photo, scan, or PDF — even blurry or tilted documents.',
-    color: 'bg-teal-500/10 text-teal-600 dark:text-teal-400',
-  },
-  {
-    icon: FileSearch,
-    title: 'Extract',
-    desc: 'High-accuracy OCR reads every word with precision across layouts.',
-    color: 'bg-violet-500/10 text-violet-600 dark:text-violet-400',
-  },
-  {
-    icon: Sparkles,
-    title: 'Auto-Fix',
-    desc: 'One click corrects OCR typos, noise, and common recognition errors.',
-    color: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
-  },
-  {
-    icon: Download,
-    title: 'Export',
-    desc: 'Download a Sandwich PDF, structured DOCX, or plain TXT file.',
-    color: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-  },
+const GITHUB = 'https://github.com/Devasurya-TECH/DocuScan-Ai'
+
+const STEPS = [
+  ['Find the page', 'Locates the sheet of paper in the photo, even on a busy desk, and flattens it to a straight-on view.'],
+  ['Clean the image', 'Removes shadows and uneven lighting, and turns sideways photos the right way up.'],
+  ['Read the text', 'Runs Tesseract OCR, choosing a column-aware or row-by-row reading mode to suit the layout.'],
+  ['Pull out the details', 'Recognises receipts, invoices and letters and extracts the merchant, date and total for you to confirm.'],
 ]
 
-const FORMATS = [
-  {
-    label: 'Sandwich PDF',
-    tag: '.PDF',
-    desc: 'Your original document image with an invisible searchable text layer — looks identical to the scan, every word selectable and copyable.',
-    accent: 'border-teal-500/30 bg-teal-50/50 dark:bg-teal-950/20',
-  },
-  {
-    label: 'Structured Word',
-    tag: '.DOCX',
-    desc: 'Native Word tables, headings, and key-value pairs reconstructed from the detected layout — fully editable in Microsoft Word or Google Docs.',
-    accent: 'border-violet-500/30 bg-violet-50/50 dark:bg-violet-950/20',
-  },
-  {
-    label: 'Plain Text',
-    tag: '.TXT',
-    desc: 'Clean UTF-8 text dump of your corrected document content, ready to paste anywhere.',
-    accent: 'border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-900/60',
-  },
-]
+function HighlightedText({ text, words }) {
+  const uncertain = new Set(words.filter((w) => w.confidence < REVIEW_THRESHOLD).map((w) => w.text))
+  return (
+    <pre className="whitespace-pre-wrap font-mono text-[0.78rem] leading-[1.55] text-ink">
+      {text.split(/(\s+)/).map((token, index) => (uncertain.has(token)
+        ? <mark key={index} className="rounded-sm bg-marker px-0.5 text-ink">{token}</mark>
+        : token))}
+    </pre>
+  )
+}
+
+function DemoFigure() {
+  const misread = demo.words.filter((w) => w.confidence < REVIEW_THRESHOLD).map((w) => w.text)
+  return (
+    <figure className="panel overflow-hidden shadow-[0_24px_60px_-28px_rgba(20,33,61,0.45)]">
+      <div className="grid sm:grid-cols-[1.1fr_1fr]">
+        <div className="relative flex items-center overflow-hidden border-b border-rule bg-ink-faint/50 p-4 sm:border-b-0 sm:border-r">
+          <div className="demo-scan relative w-full">
+            <OcrOverlay src="/demo/receipt.jpg" width={demo.width} height={demo.height} words={demo.words}
+              alt="A café receipt photographed in low light, after page detection and shadow removal" />
+          </div>
+        </div>
+        <div className="max-h-[30rem] overflow-auto p-5">
+          <p className="mb-3 text-sm font-medium text-muted">Extracted text</p>
+          <HighlightedText text={demo.text} words={demo.words} />
+        </div>
+      </div>
+      <figcaption className="flex items-start gap-3 border-t border-rule px-5 py-3 text-sm text-muted">
+        <span className="mt-1 h-3 w-5 shrink-0 rounded-sm bg-marker" aria-hidden="true" />
+        <span>
+          Highlighted words are the ones the model was unsure about. On this dim receipt that includes {misread.slice(0, 2).join(' and ')}, which
+          are real misreads of 2.85 and 28.25. Real output, read in {demo.seconds.toFixed(1)} seconds.
+        </span>
+      </figcaption>
+    </figure>
+  )
+}
+
+function BenchmarkTable() {
+  const max = Math.max(...benchmark.rows.map((row) => row.before))
+  const bar = (value, tone) => (
+    <span className="flex items-center gap-2">
+      <span className={`h-2 rounded-full ${tone}`} style={{ width: `${Math.max(2, (value / max) * 100)}%` }} />
+      <span className="w-12 shrink-0 tabular-nums">{(value * 100).toFixed(1)}%</span>
+    </span>
+  )
+  return (
+    <div className="panel overflow-x-auto">
+      <table className="w-full min-w-[560px] text-left text-sm">
+        <thead className="border-b border-rule text-muted">
+          <tr>
+            <th className="px-5 py-3 font-medium">Labelled sample</th>
+            <th className="w-[32%] px-5 py-3 font-medium">Original pipeline</th>
+            <th className="w-[32%] px-5 py-3 font-medium">Current pipeline</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-rule">
+          {benchmark.rows.map((row) => (
+            <tr key={row.label}>
+              <td className="px-5 py-2.5">{row.label}</td>
+              <td className="px-5 py-2.5">{bar(row.before, 'bg-rule')}</td>
+              <td className="px-5 py-2.5">{bar(row.after, 'bg-ink')}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot className="border-t-2 border-ink/80 font-semibold">
+          <tr>
+            <td className="px-5 py-3">Average character error rate</td>
+            <td className="px-5 py-3 tabular-nums">{(benchmark.mean.before * 100).toFixed(1)}%</td>
+            <td className="px-5 py-3 tabular-nums">{(benchmark.mean.after * 100).toFixed(1)}%</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  )
+}
 
 export default function Landing() {
-  return (
-    <div className="min-h-screen bg-[#f8fafc] dark:bg-[#07111a]">
-      {/* ── Top Nav ── */}
-      <header className="sticky top-0 z-20 border-b border-slate-200/60 bg-[#f8fafc]/90 backdrop-blur-xl dark:border-slate-800/60 dark:bg-[#07111a]/90">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
-          {/* Logo */}
-          <Link to="/" className="flex items-center gap-2.5 group">
-            <span className="grid h-9 w-9 place-items-center rounded-xl bg-teal-600 text-white shadow-md shadow-teal-600/25 transition group-hover:bg-teal-700">
-              <FileScan size={18} />
-            </span>
-            <span className="text-sm font-extrabold tracking-tight text-slate-900 dark:text-white">
-              DocuScan <em className="not-italic text-teal-600 dark:text-teal-400">AI</em>
-            </span>
-          </Link>
+  const { user, ready, startGuest } = useAuth()
+  const navigate = useNavigate()
+  const [starting, setStarting] = useState(false)
+  const [error, setError] = useState('')
 
-          {/* Auth links */}
-          <div className="flex items-center gap-2 sm:gap-3">
-            <Link
-              to="/login"
-              className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:border-teal-400 hover:text-teal-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-teal-500 dark:hover:text-teal-400"
-            >
-              <LogIn size={14} />
-              <span>Sign in</span>
-            </Link>
-            <Link
-              to="/register"
-              className="flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-md shadow-teal-600/20 transition hover:bg-teal-700"
-            >
-              <UserPlus size={14} />
-              <span className="hidden sm:inline">Create account</span>
-              <span className="sm:hidden">Sign up</span>
-            </Link>
-          </div>
-        </div>
+  // Free hosting sleeps when idle; wake the API while the visitor reads.
+  useEffect(() => { api.get('/health/').catch(() => {}) }, [])
+
+  if (ready && user && !starting) return <Navigate to="/documents" replace />
+
+  const tryIt = async () => {
+    setStarting(true)
+    setError('')
+    try {
+      await startGuest()
+      navigate('/scan')
+    } catch (err) {
+      setError(errorMessage(err))
+      setStarting(false)
+    }
+  }
+
+  const tryButton = (
+    <button type="button" onClick={tryIt} disabled={starting} className="btn-primary px-5 py-3 text-base">
+      {starting && <Loader2 size={18} className="animate-spin" />}
+      {starting ? 'Starting a guest session' : 'Try it now'}
+    </button>
+  )
+
+  return (
+    <div className="min-h-screen">
+      <header className="mx-auto flex h-16 max-w-6xl items-center justify-between px-5 sm:px-8">
+        <Logo />
+        <nav className="flex items-center gap-1 sm:gap-2">
+          <a href={GITHUB} className="btn-quiet hidden sm:inline-flex"><Github size={16} />Source</a>
+          <Link to="/signin" className="btn-quiet">Sign in</Link>
+        </nav>
       </header>
 
-      <div className="mx-auto max-w-6xl px-5 sm:px-8">
-        {/* ── Hero ── */}
-        <section className="py-20 sm:py-28">
-          <div className="max-w-2xl">
-            <span className="mb-5 inline-flex items-center gap-1.5 rounded-full border border-teal-500/30 bg-teal-500/10 px-3 py-1 text-xs font-semibold text-teal-600 dark:text-teal-400">
-              <Sparkles size={12} />
-              Production-Grade OCR Engine
-            </span>
-            <h1 className="text-4xl font-extrabold tracking-tight text-slate-900 sm:text-5xl dark:text-white">
-              Turn any document photo<br className="hidden sm:block" />
-              into editable text
+      <main>
+        <section className="mx-auto grid max-w-6xl items-center gap-12 px-5 pb-20 pt-10 sm:px-8 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:pt-16">
+          <div>
+            <h1 className="text-3xl font-bold tracking-[-0.035em] sm:text-5xl lg:text-[3.4rem] lg:leading-[1.05]">
+              <span className="block">Photos of paper in.</span>
+              <span className="block">Editable text out.</span>
             </h1>
-            <p className="mt-5 max-w-xl text-base leading-relaxed text-slate-500 dark:text-slate-400">
-              Upload a scanned document, receipt, handwritten note, or multi-page PDF.
-              DocuScan AI extracts all text, auto-corrects OCR errors, and lets you
-              download a Sandwich PDF, structured Word file, or plain text.
+            <p className="mt-6 max-w-prose text-lg text-muted">
+              DocuScan finds the page in your photo, straightens it, reads it and highlights the words it is unsure about,
+              so you know exactly what to check before exporting to Word or a searchable PDF.
             </p>
-            <div className="mt-8 flex flex-wrap gap-3">
-              <Link
-                to="/register"
-                className="inline-flex items-center gap-2 rounded-2xl bg-teal-600 px-6 py-3.5 text-sm font-bold text-white shadow-lg shadow-teal-600/25 transition hover:-translate-y-0.5 hover:bg-teal-500"
-              >
-                <UserPlus size={18} />
-                Get started free
-                <ArrowRight size={16} />
-              </Link>
-              <Link
-                to="/login"
-                className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-6 py-3.5 text-sm font-bold text-slate-700 transition hover:border-teal-400 hover:text-teal-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-teal-500"
-              >
-                Sign in
-              </Link>
+            <div className="mt-8 flex flex-wrap items-center gap-3">
+              {tryButton}
+              <Link to="/signup" className="btn-secondary px-5 py-3 text-base">Create an account</Link>
             </div>
+            <p className="mt-3 text-sm text-muted">No sign-up needed. Guest documents are deleted after 24 hours.</p>
+            {error && <p role="alert" className="mt-3 text-sm font-medium text-bad">{error}</p>}
+          </div>
+          <DemoFigure />
+        </section>
+
+        <section className="border-y border-rule bg-white">
+          <div className="mx-auto max-w-6xl px-5 py-16 sm:px-8">
+            <h2 className="text-2xl font-bold tracking-tight">What happens to your photo</h2>
+            <ol className="mt-10 grid gap-8 sm:grid-cols-2 lg:grid-cols-4">
+              {STEPS.map(([title, text], index) => (
+                <li key={title} className="border-t-2 border-ink pt-4">
+                  <span className="text-sm font-semibold text-muted">Step {index + 1}</span>
+                  <h3 className="mt-1 text-lg font-semibold">{title}</h3>
+                  <p className="mt-2 text-muted">{text}</p>
+                </li>
+              ))}
+            </ol>
           </div>
         </section>
 
-        {/* ── How it works ── */}
-        <section className="pb-20">
-          <h2 className="mb-8 text-xs font-extrabold uppercase tracking-widest text-teal-600 dark:text-teal-400">
-            How it works
-          </h2>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {FEATURES.map(({ icon: Icon, title, desc, color }, i) => (
-              <div
-                key={title}
-                className="relative rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-[#0c1824]"
-              >
-                <span className="absolute right-4 top-4 text-2xl font-black text-slate-100 dark:text-slate-800 select-none">
-                  0{i + 1}
-                </span>
-                <span className={`mb-4 inline-grid h-11 w-11 place-items-center rounded-xl ${color}`}>
-                  <Icon size={22} />
-                </span>
-                <h3 className="mb-1 font-extrabold text-slate-900 dark:text-slate-100">
-                  {title}
-                </h3>
-                <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  {desc}
-                </p>
-              </div>
-            ))}
+        <section className="mx-auto grid max-w-6xl gap-10 px-5 py-16 sm:px-8 lg:grid-cols-[0.8fr_1.2fr]">
+          <div>
+            <h2 className="text-2xl font-bold tracking-tight">Measured against hand-checked text</h2>
+            <p className="mt-4 max-w-prose text-muted">
+              Every change to the pipeline is scored on photos whose correct text was typed out by hand. Character error
+              rate is the share of characters that come out wrong, so lower is better.
+            </p>
+            <p className="mt-4 max-w-prose text-muted">
+              Words recovered (bag-of-words F1) rose from {Math.round(benchmark.f1.before * 100)}% to {Math.round(benchmark.f1.after * 100)}%.
+              Reading now takes about {benchmark.seconds.after.toFixed(1)} seconds per page on one CPU core, because hard pages get a second OCR pass.
+            </p>
+            <p className="mt-4 max-w-prose text-sm text-muted">
+              These nine samples were also used to tune the pipeline, so treat the numbers as a development score rather than
+              a held-out result. Run <code className="rounded bg-ink-faint px-1 font-mono text-[0.85em]">manage.py evaluate_ocr</code> to reproduce them.
+            </p>
           </div>
+          <BenchmarkTable />
         </section>
 
-        {/* ── Export formats ── */}
-        <section className="pb-20">
-          <h2 className="mb-8 text-xs font-extrabold uppercase tracking-widest text-teal-600 dark:text-teal-400">
-            Export formats
-          </h2>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            {FORMATS.map(({ label, tag, desc, accent }) => (
-              <div key={label} className={`rounded-2xl border p-5 ${accent}`}>
-                <div className="mb-3 flex items-center gap-2">
-                  <FileText size={16} className="text-teal-600 dark:text-teal-400" />
-                  <span className="font-extrabold text-slate-900 dark:text-slate-100">
-                    {label}
-                  </span>
-                  <code className="ml-auto rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                    {tag}
-                  </code>
-                </div>
-                <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                  {desc}
-                </p>
-              </div>
-            ))}
+        <section className="border-t border-rule bg-ink text-white">
+          <div className="mx-auto flex max-w-6xl flex-col gap-6 px-5 py-14 sm:px-8 md:flex-row md:items-center md:justify-between">
+            <div>
+              <h2 className="text-2xl font-bold tracking-tight">Try it with your own receipt</h2>
+              <p className="mt-2 text-white/75">Or use one of the built-in samples. Exports come out as text, Word or PDF.</p>
+            </div>
+            <button type="button" onClick={tryIt} disabled={starting} className="btn bg-marker px-5 py-3 text-base text-ink hover:bg-marker-deep">
+              {starting && <Loader2 size={18} className="animate-spin" />}Try it now
+            </button>
           </div>
         </section>
+      </main>
 
-        {/* ── Bottom CTA ── */}
-        <section className="mb-20 rounded-3xl bg-gradient-to-br from-slate-900 to-slate-950 p-10 text-center shadow-xl dark:from-[#0a1622] dark:to-[#060e15]">
-          <h2 className="text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
-            Ready to extract your first document?
-          </h2>
-          <p className="mt-3 text-sm text-slate-400">
-            Create a free account and start processing documents in seconds.
-          </p>
-          <Link
-            to="/register"
-            className="mt-7 inline-flex items-center gap-2 rounded-2xl bg-teal-600 px-7 py-3.5 text-sm font-bold text-white shadow-lg shadow-teal-600/25 transition hover:bg-teal-500"
-          >
-            <UserPlus size={18} />
-            Create free account
-            <ArrowRight size={16} />
-          </Link>
-        </section>
-      </div>
-
-      {/* Footer */}
-      <footer className="border-t border-slate-200/60 dark:border-slate-800/60">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-5 py-8 text-xs text-slate-400 sm:flex-row sm:px-8">
-          <div className="flex items-center gap-2">
-            <FileScan size={14} className="text-teal-600" />
-            <span className="font-bold text-slate-600 dark:text-slate-300">DocuScan AI</span>
-            <span>· AI Document Intelligence</span>
-          </div>
-          <span>© {new Date().getFullYear()} DocuScan AI. All rights reserved.</span>
-        </div>
+      <footer className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-8 text-sm text-muted sm:px-8">
+        <p>Built by Devasurya M with Django, OpenCV, Tesseract and React.</p>
+        <a href={GITHUB} className="inline-flex items-center gap-1.5 hover:text-ink"><Github size={15} />View the source</a>
       </footer>
     </div>
   )

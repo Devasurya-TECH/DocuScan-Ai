@@ -1,61 +1,61 @@
 import uuid
-from django.db import models
+from pathlib import Path
+
 from django.contrib.auth.models import User
+from django.db import models
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
+
+
+def upload_path(instance, filename):
+    """Random storage names: no personal file names in URLs, no collisions."""
+    return f'uploads/{uuid.uuid4().hex}{Path(filename).suffix.lower()}'
+
+
+def processed_path(instance, filename):
+    return f'processed/{uuid.uuid4().hex}.png'
 
 
 class Document(models.Model):
-    id = models.BigAutoField(primary_key=True)
-    user = models.ForeignKey(
-        User,
-        on_delete=models.CASCADE,
-        related_name='documents',
-        null=True,
-        blank=True
-    )
-    
     STATUS_CHOICES = [
-        ('uploaded', 'Uploaded'),
+        ('queued', 'Queued'),
         ('processing', 'Processing'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
     ]
-    
-    title = models.CharField(max_length=255, blank=True, default='')
-    uploaded_file = models.FileField(upload_to='documents/')
-    processed_file = models.FileField(upload_to='processed_documents/', blank=True, null=True)
 
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='uploaded')
-    
-    # Asynchronous job tracking
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='documents')
+    title = models.CharField(max_length=255, blank=True, default='')
+    original_filename = models.CharField(max_length=255, blank=True, default='')
+    uploaded_file = models.FileField(upload_to=upload_path)
+    processed_file = models.FileField(upload_to=processed_path, blank=True, null=True)
+    ocr_languages = models.CharField(max_length=64, blank=True, default='en')
+
+    # Job state. ``updated_at`` doubles as a heartbeat while processing.
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='queued')
     job_id = models.CharField(max_length=64, blank=True, default='')
     progress_stage = models.CharField(max_length=64, blank=True, default='')
     progress_percent = models.IntegerField(default=0)
-    
-    # OCR Outputs
+    failure_reason = models.TextField(blank=True, default='')
+
+    # OCR output
     extracted_text = models.TextField(blank=True, null=True)
     corrected_text = models.TextField(blank=True, null=True)
-    ocr_results = models.JSONField(default=list, blank=True)
+    ocr_results = models.JSONField(default=list, blank=True)      # word boxes, all pages
+    pages_data = models.JSONField(default=list, blank=True)       # per-page lines and metadata
     average_confidence = models.FloatField(blank=True, null=True)
-    ocr_engine = models.CharField(max_length=40, blank=True, default='')
+    ocr_engine = models.CharField(max_length=80, blank=True, default='')
     processing_strategy = models.CharField(max_length=80, blank=True, default='')
     quality_metrics = models.JSONField(default=dict, blank=True)
     boundary_detected = models.BooleanField(default=False)
     processing_duration = models.FloatField(blank=True, null=True)
-    failure_reason = models.TextField(blank=True, default='')
-    
-    # Intelligence & Layout
-    document_type = models.CharField(max_length=60, blank=True, default='')
-    document_data = models.JSONField(default=dict, blank=True)
-    
-    # Multi-page PDF capability
     is_multipage = models.BooleanField(default=False)
     page_count = models.IntegerField(default=1)
-    pages_data = models.JSONField(default=list, blank=True)
-    
-    # Organization, Search & Q&A
-    tags = models.JSONField(default=list, blank=True)
-    qa_history = models.JSONField(default=list, blank=True)
-    
+
+    # Document understanding (type, key fields, line items)
+    document_type = models.CharField(max_length=60, blank=True, default='')
+    document_data = models.JSONField(default=dict, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -63,31 +63,27 @@ class Document(models.Model):
         ordering = ['-created_at']
         indexes = [
             models.Index(fields=['user', '-created_at']),
-            models.Index(fields=['status']),
-            models.Index(fields=['document_type']),
+            models.Index(fields=['status', 'updated_at']),
         ]
 
     def __str__(self):
-        name = self.title or f'Document {self.id}'
-        return f'{name} ({self.status})'
+        return f'{self.title or f"Document {self.pk}"} ({self.status})'
+
+    @property
+    def effective_text(self):
+        return self.corrected_text if self.corrected_text is not None else (self.extracted_text or '')
+
+    @property
+    def file_type(self):
+        return 'pdf' if self.uploaded_file.name.lower().endswith('.pdf') else 'image'
 
 
-class DocumentExport(models.Model):
-    FORMAT_CHOICES = [('pdf', 'PDF'), ('docx', 'DOCX'), ('txt', 'TXT')]
-    MODE_CHOICES = [('original', 'Original layout'), ('clean', 'Clean layout')]
-
-    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name='exports')
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='exports', null=True, blank=True)
-    export_format = models.CharField(max_length=10, choices=FORMAT_CHOICES)
-    reconstruction_mode = models.CharField(max_length=20, choices=MODE_CHOICES)
-    file = models.FileField(upload_to='exports/')
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        ordering = ['-created_at']
-        indexes = [
-            models.Index(fields=['document', '-created_at']),
-        ]
-
-    def __str__(self):
-        return f'{self.document_id} {self.reconstruction_mode} {self.export_format}'
+@receiver(post_delete, sender=Document)
+def delete_document_files(sender, instance, **kwargs):
+    """Deleting a document also removes its files from storage."""
+    for field in (instance.uploaded_file, instance.processed_file):
+        if field and field.name:
+            try:
+                field.storage.delete(field.name)
+            except Exception:  # storage already gone; nothing useful to do
+                pass

@@ -1,471 +1,227 @@
-"""
-Document export service — TXT, DOCX (reconstructed layout), PDF (sandwich image+text overlay).
+"""Exports: TXT, Word (.docx) and PDF, always built from the user's latest text.
 
-PDF export  : Sandwich PDF — the cropped/deskewed document image is drawn as the full-page
-              background; every OCR word is drawn invisibly at its exact pixel position so
-              the resulting file looks identical to the scan but supports text selection,
-              copy, search and highlight.
+* ``txt``              the corrected text, UTF-8.
+* ``docx``             one Word paragraph per line; wide gaps become right-aligned
+                       tab stops, so receipt prices line up in Word.
+* ``pdf`` (clean)      the corrected text typeset on A4.
+* ``pdf`` (searchable) the page image with an invisible text layer on top, like
+                       a scanner app produces: it looks like the scan, but text can
+                       be searched, selected and copied. For PDF uploads the
+                       original pages are kept and only scanned pages get a layer.
 
-DOCX export : Reconstructed DOCX — layout analysis groups words into headings, paragraphs
-              and tables; python-docx inserts native Word elements (Heading styles, body
-              paragraphs with tab-stop key-value pairs, and proper Table objects) so the
-              exported Word document is fully editable while preserving the original
-              column / grid structure.
-
-TXT export  : Plain UTF-8 text dump of the latest human-corrected content.
+Files are generated in memory and streamed back; nothing is written to
+storage, so exports never go stale or fill the disk.
 """
 
 from __future__ import annotations
 
 import io
+import re
+from functools import lru_cache
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Any
 
-from django.core.files import File
-
-# ── python-docx ──────────────────────────────────────────────────────────────
-from docx import Document as DocxDocument
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml.ns import qn
-from docx.oxml import OxmlElement
-from docx.shared import Inches, Pt, RGBColor, Twips
-
-# ── ReportLab (PDF) ───────────────────────────────────────────────────────────
-from reportlab.lib.pagesizes import A4, letter
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.lib.units import inch, mm
-from reportlab.pdfgen import canvas as pdf_canvas
+from docx import Document as WordDocument
+from docx.enum.text import WD_TAB_ALIGNMENT
+from docx.shared import Pt
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
-from ..models import DocumentExport
+from .document_processing import read_file_bytes
+
+GAP = re.compile(r' {3,}')
+FONT_CANDIDATES = {
+    'sans': ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'],
+    'mono': ['/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf'],
+}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Public entry point
-# ─────────────────────────────────────────────────────────────────────────────
+class ExportError(ValueError):
+    pass
 
-def create_export(document, export_format: str, reconstruction_mode: str = 'clean'):
-    """
-    Export a completed document to TXT, DOCX, or PDF and persist as a
-    ``DocumentExport`` record.  Returns the saved export object.
-    """
+
+@lru_cache(maxsize=None)
+def _font(kind: str) -> str:
+    """Register a Unicode TTF if available; fall back to a built-in font."""
+    for path in FONT_CANDIDATES[kind]:
+        if Path(path).exists():
+            name = f'DocuScan-{kind}'
+            pdfmetrics.registerFont(TTFont(name, path))
+            return name
+    return 'Courier' if kind == 'mono' else 'Helvetica'
+
+
+def export_document(document, export_format: str, mode: str = 'clean') -> tuple[bytes, str, str]:
+    """Return ``(content, filename, content_type)``."""
     if document.status != 'completed':
-        raise ValueError('Only completed documents can be exported.')
-    if export_format not in {'pdf', 'docx', 'txt'}:
-        raise ValueError("format must be 'pdf', 'docx', or 'txt'")
-
-    effective_text: str = document.corrected_text or document.extracted_text or ''
-
-    export = DocumentExport(
-        document=document,
-        export_format=export_format,
-        reconstruction_mode=reconstruction_mode,
-    )
-    safe_stem = (
-        Path(document.uploaded_file.name).stem
-        if document.uploaded_file
-        else f'document_{document.id}'
-    )
-    storage_filename = f'document_{document.id}/{safe_stem}.{export_format}'
-
-    with NamedTemporaryFile(suffix=f'.{export_format}', delete=False) as tmp:
-        local_path = Path(tmp.name)
-
-    try:
-        if export_format == 'txt':
-            _build_txt(effective_text, local_path)
-
-        elif export_format == 'docx':
-            _build_reconstructed_docx(document, effective_text, local_path)
-
-        elif export_format == 'pdf':
-            _build_sandwich_pdf(document, effective_text, local_path)
-
-        with local_path.open('rb') as generated:
-            export.file.save(storage_filename, File(generated), save=False)
-        export.save()
-
-    finally:
-        local_path.unlink(missing_ok=True)
-
-    return export
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# TXT
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _build_txt(text: str, path: Path) -> None:
-    path.write_text(text, encoding='utf-8')
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Sandwich PDF
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _build_sandwich_pdf(document, fallback_text: str, path: Path) -> None:
-    """
-    Draw the document image as a full-page background, then overlay every OCR
-    word at its exact bounding-box position using invisible (render mode 3) text.
-    Falls back to a plain-text ReportLab PDF when no image or bounding boxes exist.
-    """
-    # ── 1. Resolve the best available image ──────────────────────────────────
-    image_path: Path | None = None
-    if document.processed_file:
-        try:
-            image_path = Path(document.processed_file.path)
-            if not image_path.exists():
-                image_path = None
-        except Exception:
-            image_path = None
-
-    if image_path is None and document.uploaded_file:
-        try:
-            image_path = Path(document.uploaded_file.path)
-            if not image_path.exists():
-                image_path = None
-        except Exception:
-            image_path = None
-
-    # ── 2. No image → plain-text fallback ────────────────────────────────────
-    if image_path is None:
-        _build_plain_pdf(fallback_text, path)
-        return
-
-    # ── 3. Measure image in pixels ───────────────────────────────────────────
-    try:
-        from PIL import Image as PilImage
-        with PilImage.open(image_path) as pil_img:
-            img_w_px, img_h_px = pil_img.size
-    except Exception:
-        _build_plain_pdf(fallback_text, path)
-        return
-
-    if img_w_px <= 0 or img_h_px <= 0:
-        _build_plain_pdf(fallback_text, path)
-        return
-
-    # ── 4. Scale to A4 (preserve aspect ratio) ───────────────────────────────
-    a4_w_pt, a4_h_pt = A4  # 595.27 × 841.89 pts
-    scale = min(a4_w_pt / img_w_px, a4_h_pt / img_h_px)
-    page_w_pt = img_w_px * scale
-    page_h_pt = img_h_px * scale
-
-    # px → pt conversion factor
-    px_to_pt = scale  # 1 px = scale pts
-
-    # ── 5. Create canvas ──────────────────────────────────────────────────────
-    c = pdf_canvas.Canvas(str(path), pagesize=(page_w_pt, page_h_pt))
-
-    # ── 6. Draw the image as background ──────────────────────────────────────
-    # ReportLab Y-axis is bottom-up; image top-left maps to PDF (0, 0) only when
-    # drawn at y=0 with height=page_h_pt (fills whole page).
-    c.drawImage(
-        str(image_path),
-        x=0, y=0,
-        width=page_w_pt, height=page_h_pt,
-        preserveAspectRatio=False,
-        mask='auto',
-    )
-
-    # ── 7. Overlay invisible text at bounding-box positions ───────────────────
-    detections: list[dict[str, Any]] = document.ocr_results or []
-    if detections:
-        _draw_invisible_text_layer(c, detections, img_w_px, img_h_px, page_w_pt, page_h_pt, px_to_pt)
-    else:
-        # No bounding boxes — write visible text in a simple column so the PDF
-        # still has selectable content (better than nothing).
-        _draw_fallback_text_column(c, fallback_text, page_w_pt, page_h_pt)
-
-    c.save()
-
-
-def _draw_invisible_text_layer(
-    c,
-    detections: list[dict],
-    img_w_px: float,
-    img_h_px: float,
-    page_w_pt: float,
-    page_h_pt: float,
-    px_to_pt: float,
-) -> None:
-    """
-    For every OCR detection place a text object in render-mode 3 (invisible)
-    at the matching page coordinate.  The font size is scaled to fit the
-    bounding-box height so copy-pasted text has correct word spacing.
-    """
-    for det in detections:
-        word_text: str = str(det.get('text') or '').strip()
-        bbox = det.get('bounding_box') or []
-        if not word_text or len(bbox) < 4:
-            continue
-
-        # Pixel coordinates of the top-left and bottom-right corners
-        xs = [pt[0] for pt in bbox]
-        ys = [pt[1] for pt in bbox]
-        x1_px, y1_px = min(xs), min(ys)   # top-left in image space
-        x2_px, y2_px = max(xs), max(ys)   # bottom-right in image space
-        box_h_px = max(1, y2_px - y1_px)
-        box_w_px = max(1, x2_px - x1_px)
-
-        # Convert to PDF points (PDF Y is bottom-up)
-        x_pt = x1_px * px_to_pt
-        # In PDF, y=0 is bottom of page; image y=0 is top of image
-        y_pt = page_h_pt - (y2_px * px_to_pt)   # baseline ≈ bottom of bbox
-
-        font_size = max(4.0, box_h_px * px_to_pt * 0.85)
-
-        # Clamp width so text fits in the bbox
-        char_count = max(1, len(word_text))
-        available_w = box_w_px * px_to_pt
-        # Rough: Helvetica char width ≈ 0.5 × font_size
-        est_w = char_count * font_size * 0.5
-        if est_w > available_w and est_w > 0:
-            font_size = font_size * (available_w / est_w)
-            font_size = max(4.0, font_size)
-
-        try:
-            t = c.beginText(x_pt, y_pt)
-            t.setTextRenderMode(3)      # 3 = invisible (no fill, no stroke)
-            t.setFont('Helvetica', font_size)
-            t.textLine(word_text)
-            c.drawText(t)
-        except Exception:
-            pass  # never crash export on a single bad word
-
-
-def _draw_fallback_text_column(c, text: str, page_w_pt: float, page_h_pt: float) -> None:
-    """Draw plain-black readable text when there are no bounding boxes."""
-    margin = 36  # 0.5 inch
-    font_size = 10
-    leading = 14
-    x = margin
-    y = page_h_pt - margin - font_size
-
-    c.setFillColorRGB(0, 0, 0)
-    c.setFont('Helvetica', font_size)
-
-    for line in text.split('\n'):
-        if y < margin:
-            c.showPage()
-            y = page_h_pt - margin - font_size
-            c.setFillColorRGB(0, 0, 0)
-            c.setFont('Helvetica', font_size)
-        c.drawString(x, y, line[:200])  # truncate extremely long lines
-        y -= leading
-
-
-def _build_plain_pdf(text: str, path: Path) -> None:
-    """ReportLab flowable PDF — used when there is no document image."""
-    doc = SimpleDocTemplate(
-        str(path),
-        pagesize=letter,
-        leftMargin=0.75 * inch,
-        rightMargin=0.75 * inch,
-        topMargin=0.75 * inch,
-        bottomMargin=0.75 * inch,
-    )
-    styles = getSampleStyleSheet()
-    normal = styles['Normal']
-    normal.fontSize = 10
-    normal.leading = 14
-
-    story = []
-    for para in text.split('\n'):
-        if para.strip():
-            safe = para.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-            story.append(Paragraph(safe, normal))
-        else:
-            story.append(Spacer(1, 0.08 * inch))
-
-    if not story:
-        story.append(Paragraph('No text extracted.', normal))
-
-    doc.build(story)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Reconstructed DOCX
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _build_reconstructed_docx(document, fallback_text: str, path: Path) -> None:
-    """
-    Build a DOCX that mirrors the original layout:
-    - Headings for detected heading lines
-    - Native Word Table objects for detected price/data tables
-    - Tab-stop aligned key-value pairs for summary sections
-    - Multi-column text wrapped in a two-column section (when detected)
-    Falls back to a simple paragraph dump when layout data is absent.
-    """
-    layout: dict[str, Any] = {}
-    if document.document_data and isinstance(document.document_data, dict):
-        layout = document.document_data
-
-    # If layout analysis ran and produced structured output use it;
-    # otherwise run it now from raw ocr_results.
-    if not layout.get('lines') and document.ocr_results:
-        try:
-            from .layout_analysis import analyse_layout
-            layout = analyse_layout(document.ocr_results)
-        except Exception:
-            layout = {}
-
-    doc = DocxDocument()
-
-    # ── Default body font ─────────────────────────────────────────────────────
-    _set_default_font(doc, 'Calibri', 11)
-
-    if not layout.get('lines'):
-        # Simple paragraph fallback
-        _add_plain_paragraphs(doc, fallback_text)
-        doc.save(str(path))
-        return
-
-    lines: list[dict] = layout.get('lines', [])
-    paragraphs: list[dict] = layout.get('paragraphs', [])
-    tables_data: list[dict] = layout.get('tables', [])
-    sections_data: list[dict] = layout.get('sections', [])
-    columns: list[dict] = layout.get('columns', [])
-    reading_order: list[str] = layout.get('reading_order', [line['id'] for line in lines])
-    header_line_ids: set[str] = set(layout.get('header_line_ids', []))
-    footer_line_ids: set[str] = set(layout.get('footer_line_ids', []))
-
-    # Build lookup maps
-    line_by_id: dict[str, dict] = {ln['id']: ln for ln in lines}
-    table_line_ids: set[str] = {lid for t in tables_data for lid in t.get('line_ids', [])}
-    heading_line_ids: set[str] = set()
-    for sec in sections_data:
-        if sec.get('heading_line_id'):
-            heading_line_ids.add(sec['heading_line_id'])
-
-    # Paragraph lines lookup
-    para_line_ids: dict[str, str] = {}  # line_id → paragraph_id
-    for para in paragraphs:
-        for lid in para.get('line_ids', []):
-            para_line_ids[lid] = para['id']
-
-    # ── Build doc in reading order ────────────────────────────────────────────
-    emitted_table_ids: set[str] = set()
-    emitted_line_ids: set[str] = set()
-
-    for line_id in reading_order:
-        line = line_by_id.get(line_id)
-        if not line:
-            continue
-        if line_id in emitted_line_ids:
-            continue
-
-        # ── Header / footer — emit as smaller italic ──────────────────────────
-        if line_id in header_line_ids or line_id in footer_line_ids:
-            p = doc.add_paragraph()
-            run = p.add_run(line['text'])
-            run.font.size = Pt(8)
-            run.font.italic = True
-            run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
-            emitted_line_ids.add(line_id)
-            continue
-
-        # ── Heading ───────────────────────────────────────────────────────────
-        if line_id in heading_line_ids:
-            doc.add_heading(line['text'], level=1)
-            emitted_line_ids.add(line_id)
-            continue
-
-        # ── Table ─────────────────────────────────────────────────────────────
-        table_match = next(
-            (t for t in tables_data if line_id in t.get('line_ids', []) and t['id'] not in emitted_table_ids),
-            None,
-        )
-        if table_match:
-            _add_table_block(doc, table_match)
-            emitted_table_ids.add(table_match['id'])
-            for lid in table_match.get('line_ids', []):
-                emitted_line_ids.add(lid)
-            continue
-
-        # ── Regular line / key-value pair ─────────────────────────────────────
-        if line_id in table_line_ids:
-            emitted_line_ids.add(line_id)
-            continue  # already handled above
-
-        _add_line_paragraph(doc, line)
-        emitted_line_ids.add(line_id)
-
-    doc.save(str(path))
-
-
-# ── DOCX helpers ──────────────────────────────────────────────────────────────
-
-def _set_default_font(doc: DocxDocument, name: str, size_pt: int) -> None:
-    style = doc.styles['Normal']
-    style.font.name = name
-    style.font.size = Pt(size_pt)
-
-
-def _add_plain_paragraphs(doc: DocxDocument, text: str) -> None:
-    for line in text.split('\n'):
-        if line.strip():
-            doc.add_paragraph(line)
-        else:
-            doc.add_paragraph('')
-
-
-def _add_table_block(doc: DocxDocument, table_data: dict) -> None:
-    """Insert a native Word Table for a detected receipt/data table."""
-    rows_data = table_data.get('rows', [])
-    columns = table_data.get('columns', ['description', 'amount'])
-    if not rows_data:
-        return
-
-    num_cols = len(columns)
-    tbl = doc.add_table(rows=1, cols=num_cols)
-    tbl.style = 'Table Grid'
-
-    # Header row
-    hdr_cells = tbl.rows[0].cells
-    for col_idx, col_name in enumerate(columns):
-        cell = hdr_cells[col_idx]
-        cell.text = col_name.title()
-        for run in cell.paragraphs[0].runs:
-            run.font.bold = True
-
-    # Data rows
-    for row_data in rows_data:
-        cells_data = row_data.get('cells', [])
-        row_cells = tbl.add_row().cells
-        for col_idx in range(num_cols):
-            if col_idx < len(cells_data):
-                row_cells[col_idx].text = cells_data[col_idx].get('text', '')
+        raise ExportError('Text is still being extracted. Try again when processing is complete.')
+    stem = re.sub(r'[^\w\- ]+', '', document.title or f'document-{document.pk}').strip() or f'document-{document.pk}'
+    text = document.effective_text
+    if export_format == 'txt':
+        return text.encode('utf-8'), f'{stem}.txt', 'text/plain; charset=utf-8'
+    if export_format == 'docx':
+        return build_docx(text), f'{stem}.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    if export_format == 'pdf' and mode == 'searchable':
+        return build_searchable_pdf(document), f'{stem} (searchable).pdf', 'application/pdf'
+    if export_format == 'pdf':
+        return build_clean_pdf(text, stem), f'{stem}.pdf', 'application/pdf'
+    raise ExportError(f'Unsupported export format: {export_format}')
+
+
+# ---------------------------------------------------------------------------
+# Word
+# ---------------------------------------------------------------------------
+
+def build_docx(text: str) -> bytes:
+    word = WordDocument()
+    normal = word.styles['Normal']
+    normal.font.name = 'Calibri'
+    normal.font.size = Pt(11)
+    normal.paragraph_format.space_after = Pt(0)
+    section = word.sections[0]
+    usable_width = section.page_width - section.left_margin - section.right_margin
+
+    blocks = [block for block in re.split(r'\n\s*\n', text.strip()) if block.strip()] if text.strip() else []
+    if not blocks:
+        word.add_paragraph('(No text was extracted from this document.)')
+    for block_index, block in enumerate(blocks):
+        for line_index, line in enumerate(block.split('\n')):
+            paragraph = word.add_paragraph()
+            parts = GAP.split(line.rstrip())
+            if len(parts) > 1:
+                # "Item name      12.99" -> name, tab, right-aligned amount.
+                paragraph.paragraph_format.tab_stops.add_tab_stop(usable_width, WD_TAB_ALIGNMENT.RIGHT)
+                paragraph.add_run('    '.join(parts[:-1]) + '\t' + parts[-1])
             else:
-                row_cells[col_idx].text = ''
+                paragraph.add_run(line.strip())
+            if block_index == 0 and line_index == 0 and len(line) <= 60:
+                paragraph.runs[0].bold = True
+                paragraph.runs[0].font.size = Pt(14)
+        word.paragraphs[-1].paragraph_format.space_after = Pt(10)
+    buffer = io.BytesIO()
+    word.save(buffer)
+    return buffer.getvalue()
 
-    # Add a blank paragraph after the table
-    doc.add_paragraph('')
+
+# ---------------------------------------------------------------------------
+# Clean PDF
+# ---------------------------------------------------------------------------
+
+def _escape(value: str) -> str:
+    return value.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
-def _add_line_paragraph(doc: DocxDocument, line: dict) -> None:
-    """
-    Add a paragraph for a single OCR line.  Lines that look like key-value
-    pairs (e.g. "Date: 12/01/2025") get a tab-stop so the value aligns
-    with other values in the section.
-    """
-    text: str = line.get('text', '').strip()
-    if not text:
-        return
+def build_clean_pdf(text: str, title: str) -> bytes:
+    buffer = io.BytesIO()
+    pdf = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
+                            topMargin=20 * mm, bottomMargin=20 * mm, title=title, author='DocuScan AI')
+    tabular = bool(GAP.search(text))  # receipts: monospace keeps columns aligned
+    body = ParagraphStyle('body', fontName=_font('mono' if tabular else 'sans'), fontSize=9.5 if tabular else 11,
+                          leading=13 if tabular else 15)
+    story = []
+    for block in re.split(r'\n\s*\n', text.strip()) if text.strip() else []:
+        for line in block.split('\n'):
+            content = _escape(line.rstrip()).replace('  ', '&nbsp; ') if tabular else _escape(line.strip())
+            story.append(Paragraph(content or '&nbsp;', body))
+        story.append(Spacer(1, 8))
+    if not story:
+        story.append(Paragraph('(No text was extracted from this document.)', body))
+    pdf.build(story)
+    return buffer.getvalue()
 
-    elements: list[dict] = line.get('elements', [])
-    # Detect key-value: exactly two spatially-separated elements where the
-    # first ends with ':' or is a known label word.
-    if len(elements) == 2:
-        gap = (elements[1]['position']['x']
-               - (elements[0]['position']['x'] + elements[0]['position']['width']))
-        total_w = max(e['position']['x'] + e['position']['width'] for e in elements) - min(e['position']['x'] for e in elements)
-        if gap > total_w * 0.15 or elements[0]['text'].rstrip().endswith(':'):
-            p = doc.add_paragraph()
-            p.paragraph_format.tab_stops.add_tab_stop(Inches(2.5))
-            p.add_run(elements[0]['text'] + '\t')
-            p.add_run(elements[1]['text'])
-            return
 
-    doc.add_paragraph(text)
+# ---------------------------------------------------------------------------
+# Searchable PDF
+# ---------------------------------------------------------------------------
+
+def _line_texts(document) -> list[list[str]]:
+    """Text for every stored line, per page, using the user's corrections when
+    they line up one-to-one with the OCR lines (the usual case: fixing words)."""
+    pages = document.pages_data or []
+    original = [[line['text'] for line in page.get('lines', [])] for page in pages]
+    if document.corrected_text is None:
+        return original
+    corrected = [line for line in document.corrected_text.split('\n') if line.strip()]
+    if len(corrected) != sum(len(lines) for lines in original):
+        return original  # lines were added or removed; keep OCR text aligned with the image
+    out, position = [], 0
+    for lines in original:
+        out.append(corrected[position:position + len(lines)])
+        position += len(lines)
+    return out
+
+
+def _draw_invisible_lines(pdf, lines, texts, px_to_pt, page_height_pt):
+    font = _font('sans')
+    for line, text in zip(lines, texts):
+        box = line.get('box')
+        text = GAP.sub('  ', text.strip())
+        if not box or not text:
+            continue
+        x0, y0, x1, y1 = (value * px_to_pt for value in box)
+        size = max(4.0, (y1 - y0) * 0.85)
+        natural = pdfmetrics.stringWidth(text, font, size) or 1.0
+        obj = pdf.beginText(x0, page_height_pt - y1 + (y1 - y0) * 0.15)
+        obj.setTextRenderMode(3)  # invisible: selectable and searchable, not painted
+        obj.setFont(font, size)
+        obj.setHorizScale(max(10.0, min(400.0, 100.0 * (x1 - x0) / natural)))
+        obj.textLine(text)
+        pdf.drawText(obj)
+
+
+def build_searchable_pdf(document) -> bytes:
+    if document.file_type == 'pdf':
+        return _overlay_original_pdf(document)
+    if not document.processed_file:
+        raise ExportError('The page image is not available for this document. Reprocess it first.')
+    from reportlab.lib.utils import ImageReader
+    image = ImageReader(io.BytesIO(read_file_bytes(document.processed_file)))
+    width_px, height_px = image.getSize()
+    px_to_pt = min(A4[0] / width_px, A4[1] / height_px)
+    width_pt, height_pt = width_px * px_to_pt, height_px * px_to_pt
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(width_pt, height_pt))
+    pdf.setTitle(document.title or 'Document')
+    pdf.drawImage(image, 0, 0, width=width_pt, height=height_pt)
+    page = (document.pages_data or [{}])[0]
+    _draw_invisible_lines(pdf, page.get('lines', []), _line_texts(document)[0] if document.pages_data else [], px_to_pt, height_pt)
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
+def _overlay_original_pdf(document) -> bytes:
+    """Keep the uploaded PDF's pages and add invisible text to OCR'd pages."""
+    from pypdf import PdfReader, PdfWriter
+
+    original = read_file_bytes(document.uploaded_file)
+    pages = document.pages_data or []
+    if not any(page.get('source') == 'ocr' for page in pages):
+        return original  # digital PDF: already searchable
+    reader = PdfReader(io.BytesIO(original))
+    writer = PdfWriter(clone_from=reader)
+    texts = _line_texts(document)
+    for page, page_texts in zip(pages, texts):
+        if page.get('source') != 'ocr' or page.get('rotation') or not page.get('render_scale'):
+            continue
+        target = writer.pages[page['page'] - 1]
+        box = target.mediabox
+        width_pt, height_pt = float(box.width), float(box.height)
+        layer = io.BytesIO()
+        pdf = canvas.Canvas(layer, pagesize=(width_pt, height_pt))
+        _draw_invisible_lines(pdf, page['lines'], page_texts, 1.0 / page['render_scale'], height_pt)
+        pdf.showPage()
+        pdf.save()
+        overlay = PdfReader(io.BytesIO(layer.getvalue())).pages[0]
+        if float(box.left) or float(box.bottom):
+            from pypdf import Transformation
+            overlay.add_transformation(Transformation().translate(float(box.left), float(box.bottom)))
+        target.merge_page(overlay)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()

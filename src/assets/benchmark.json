@@ -1,0 +1,61 @@
+{
+ "rows": [
+  {
+   "label": "Clean receipt",
+   "before": 0.12,
+   "after": 0.0085
+  },
+  {
+   "label": "Tilted invoice",
+   "before": 0.078,
+   "after": 0.0904
+  },
+  {
+   "label": "Receipt in low light",
+   "before": 0.424,
+   "after": 0.0221
+  },
+  {
+   "label": "Wrinkled receipt",
+   "before": 0.164,
+   "after": 0.0144
+  },
+  {
+   "label": "Long supermarket receipt",
+   "before": 0.09,
+   "after": 0.0366
+  },
+  {
+   "label": "Receipt shot at an angle",
+   "before": 0.877,
+   "after": 0.0657
+  },
+  {
+   "label": "Two-column article",
+   "before": 0.001,
+   "after": 0.0
+  },
+  {
+   "label": "Dense A4 page",
+   "before": 0.003,
+   "after": 0.0
+  },
+  {
+   "label": "Typed letter",
+   "before": 0.045,
+   "after": 0.0
+  }
+ ],
+ "mean": {
+  "before": 0.2,
+  "after": 0.0264
+ },
+ "f1": {
+  "before": 0.81,
+  "after": 0.9709
+ },
+ "seconds": {
+  "before": 0.58,
+  "after": 1.1103
+ }
+}

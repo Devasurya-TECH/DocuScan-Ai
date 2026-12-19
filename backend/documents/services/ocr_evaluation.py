@@ -1,84 +1,59 @@
-"""Ground-truth OCR evaluation utilities.
+"""Accuracy metrics against hand-checked ground truth.
 
-Confidence is a model signal, not a measure of transcription accuracy. These
-functions intentionally require a supplied reference transcription before
-reporting Character Error Rate (CER) or Word Error Rate (WER).
+OCR confidence is the model's opinion of itself, not accuracy. These metrics
+compare extracted text with a verified transcription:
+
+* CER  character error rate = edit distance / reference length (order-sensitive)
+* WER  word error rate, same at word level
+* F1   bag-of-words F1: did we recover the right words, ignoring reading order.
+       Useful for receipts, where "item ... price" order is ambiguous.
 """
 
 import re
+from collections import Counter
 
 
 def normalize_text(value):
-    """Normalise whitespace and case for repeatable OCR benchmark comparisons."""
     return re.sub(r'\s+', ' ', value or '').strip().lower()
 
 
 def levenshtein_distance(reference, hypothesis):
-    """Return the edit distance without requiring an additional package."""
     if len(reference) < len(hypothesis):
         reference, hypothesis = hypothesis, reference
-
     previous = list(range(len(hypothesis) + 1))
-    for reference_index, reference_item in enumerate(reference, start=1):
-        current = [reference_index]
-        for hypothesis_index, hypothesis_item in enumerate(hypothesis, start=1):
-            current.append(min(
-                current[-1] + 1,
-                previous[hypothesis_index] + 1,
-                previous[hypothesis_index - 1] + (reference_item != hypothesis_item),
-            ))
+    for i, ref_item in enumerate(reference, start=1):
+        current = [i]
+        for j, hyp_item in enumerate(hypothesis, start=1):
+            current.append(min(current[-1] + 1, previous[j] + 1, previous[j - 1] + (ref_item != hyp_item)))
         previous = current
     return previous[-1]
 
 
 def error_rate(reference, hypothesis, unit='character'):
-    """Calculate CER or WER from known ground truth, returning ``None`` if absent."""
-    reference_text = normalize_text(reference)
-    hypothesis_text = normalize_text(hypothesis)
-    if not reference_text:
+    reference, hypothesis = normalize_text(reference), normalize_text(hypothesis)
+    if not reference:
         return None
-
     if unit == 'word':
-        reference_units = reference_text.split()
-        hypothesis_units = hypothesis_text.split()
-    elif unit == 'character':
-        reference_units = list(reference_text)
-        hypothesis_units = list(hypothesis_text)
-    else:
+        reference, hypothesis = reference.split(), hypothesis.split()
+    elif unit != 'character':
         raise ValueError("unit must be 'character' or 'word'")
+    return levenshtein_distance(list(reference), list(hypothesis)) / len(reference)
 
-    return levenshtein_distance(reference_units, hypothesis_units) / len(reference_units)
+
+def bag_of_words_f1(reference, hypothesis):
+    tokens = lambda text: Counter(re.findall(r'[a-z0-9]+', (text or '').lower()))
+    ref, hyp = tokens(reference), tokens(hypothesis)
+    true_positives = sum((ref & hyp).values())
+    if not true_positives:
+        return 0.0
+    precision = true_positives / sum(hyp.values())
+    recall = true_positives / sum(ref.values())
+    return 2 * precision * recall / (precision + recall)
 
 
-def evaluate_ocr(reference_text, detections, elapsed_seconds=None):
-    """Build an accuracy report for a single OCR run against a reference text."""
-    extracted_text = '\n'.join(item['text'] for item in detections)
-    confidences = [item['confidence'] for item in detections]
+def evaluate(reference, hypothesis):
     return {
-        'character_error_rate': error_rate(reference_text, extracted_text, 'character'),
-        'word_error_rate': error_rate(reference_text, extracted_text, 'word'),
-        'average_confidence': sum(confidences) / len(confidences) if confidences else None,
-        'detection_count': len(detections),
-        'processing_seconds': elapsed_seconds,
+        'cer': error_rate(reference, hypothesis),
+        'wer': error_rate(reference, hypothesis, 'word'),
+        'f1': bag_of_words_f1(reference, hypothesis),
     }
-
-
-def benchmark_easyocr_variants(image, reference_text, strategy_names=None):
-    """Evaluate EasyOCR variants against labelled ground truth.
-
-    This is intentionally a benchmarking helper, not the upload-time selection
-    mechanism. It lets the team compare CER/WER, coverage, confidence and time
-    on a labelled dataset before changing production defaults.
-    """
-    from .image_enhancement import build_ocr_variants
-    from .ocr_service import run_ocr
-
-    report = []
-    for strategy, candidate_image in build_ocr_variants(image, strategy_names).items():
-        detections, elapsed_seconds = run_ocr(candidate_image)
-        report.append({
-            'engine': 'easyocr',
-            'strategy': strategy,
-            **evaluate_ocr(reference_text, detections, elapsed_seconds),
-        })
-    return sorted(report, key=lambda item: (item['word_error_rate'], item['character_error_rate']))
