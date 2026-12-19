@@ -2,6 +2,7 @@ import { Link, Navigate, Route, Routes } from 'react-router-dom'
 import AppShell from './components/AppShell'
 import Logo from './components/Logo'
 import RequireAuth from './components/RequireAuth'
+import ServerStatus from './components/ServerStatus'
 import { AuthProvider } from './lib/auth'
 import { SignIn, SignUp } from './pages/AuthPages'
 import Landing from './pages/Landing'
@@ -35,6 +36,7 @@ export default function App() {
         <Route path="/dashboard" element={<Navigate to="/documents" replace />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
+      <ServerStatus />
     </AuthProvider>
   )
 }

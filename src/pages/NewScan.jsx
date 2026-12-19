@@ -6,6 +6,7 @@ import LanguagePicker from '../components/LanguagePicker'
 import ProgressSteps from '../components/ProgressSteps'
 import { errorMessage } from '../lib/api'
 import { getConfig, pollUntilDone, uploadDocument } from '../lib/documents'
+import { serverIsReady, useServerStatus, whenServerReady } from '../lib/server'
 
 const SAMPLES = [
   { file: '/samples/cafe-receipt.jpg', name: 'cafe-receipt.jpg', label: 'Café receipt in low light' },
@@ -17,12 +18,13 @@ export default function NewScan() {
   const [config, setConfig] = useState({ languages: [{ code: 'en', label: 'English' }], max_upload_mb: 15, max_pdf_pages: 10 })
   const [file, setFile] = useState(null)
   const [languages, setLanguages] = useState('en')
-  const [phase, setPhase] = useState('choose') // choose | uploading | processing | failed
+  const [phase, setPhase] = useState('choose') // choose | waking | uploading | processing | failed
   const [uploadPercent, setUploadPercent] = useState(0)
   const [stage, setStage] = useState('')
   const [error, setError] = useState('')
   const [documentId, setDocumentId] = useState(null)
   const poller = useRef(null)
+  const server = useServerStatus()
 
   useEffect(() => { getConfig().then(setConfig).catch(() => {}) }, [])
   useEffect(() => () => poller.current?.stop(), [])
@@ -43,9 +45,13 @@ export default function NewScan() {
 
   const start = async () => {
     setError('')
-    setPhase('uploading')
     setUploadPercent(0)
     try {
+      if (!serverIsReady()) {
+        setPhase('waking')
+        await whenServerReady()
+      }
+      setPhase('uploading')
       const document = await uploadDocument(file, languages, setUploadPercent)
       setDocumentId(document.id)
       if (document.status === 'completed') { navigate(`/documents/${document.id}`); return }
@@ -62,7 +68,7 @@ export default function NewScan() {
     }
   }
 
-  const busy = phase === 'uploading' || phase === 'processing'
+  const busy = phase === 'waking' || phase === 'uploading' || phase === 'processing'
 
   return (
     <div className="mx-auto max-w-5xl">
@@ -92,8 +98,13 @@ export default function NewScan() {
           {busy ? (
             <div className="sheet p-6">
               <p className="mb-4 font-semibold">Reading {file?.name}</p>
-              <ProgressSteps stage={stage} uploading={phase === 'uploading'} uploadPercent={uploadPercent} />
-              <p className="mt-5 text-sm text-muted">Most pages take a second or two. The first request after a quiet spell can take longer while the server wakes up.</p>
+              <ProgressSteps stage={stage} uploading={phase === 'uploading'} uploadPercent={uploadPercent}
+                waking={phase === 'waking' ? server.elapsed : null} />
+              <p className="mt-5 text-sm text-muted">
+                {phase === 'waking'
+                  ? 'The server was asleep. Your file uploads automatically as soon as it is running.'
+                  : 'Most pages take a second or two.'}
+              </p>
             </div>
           ) : (
             <>

@@ -136,8 +136,9 @@ the Tesseract binary, which Vercel's serverless functions do not provide).
    `VITE_API_URL=https://<your-service>.onrender.com`. `vercel.json` handles client-side routes.
 
 Things to know about Render's free plan: 512 MB RAM and 0.1 CPU, so a page takes noticeably longer than locally; the
-service sleeps after 15 idle minutes and takes about a minute to wake (the landing page pings the API on load to start
-that early); and the local disk is wiped on restart, so uploaded images disappear while text stored in Postgres stays.
+service sleeps after 15 idle minutes and takes about a minute to wake. The frontend handles this: every page load pings
+`/api/health/`, and if the server is asleep a panel explains why, counts the seconds and says when it is ready. Uploads
+and sign-ins made during the wait are held and sent automatically once it answers (`src/lib/server.js`); and the local disk is wiped on restart, so uploaded images disappear while text stored in Postgres stays.
 Set `USE_S3_STORAGE=true` with Cloudflare R2 credentials to keep files too. The Starter plan (0.5 CPU, no sleep) is the
 cheapest upgrade.
 

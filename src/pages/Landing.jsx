@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowRight, Github, Loader2 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import benchmark from '../assets/benchmark.json'
 import demo from '../assets/demo-receipt.json'
@@ -7,8 +7,9 @@ import Dimensioned from '../components/Dimensioned'
 import Logo from '../components/Logo'
 import OcrOverlay, { REVIEW_THRESHOLD } from '../components/OcrOverlay'
 import ThemeToggle from '../components/ThemeToggle'
-import api, { errorMessage } from '../lib/api'
+import { errorMessage } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { formatWait, useServerStatus } from '../lib/server'
 
 const GITHUB = 'https://github.com/Devasurya-TECH/DocuScan-Ai'
 
@@ -124,9 +125,9 @@ export default function Landing() {
   const navigate = useNavigate()
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState('')
-
-  // Free hosting sleeps when idle; wake the API while the visitor reads.
-  useEffect(() => { api.get('/health/').catch(() => {}) }, [])
+  const server = useServerStatus()
+  const waitingForServer = starting && server.status === 'waking'
+  const startLabel = waitingForServer ? `Starting the server (${formatWait(server.elapsed)})` : 'Starting a guest session'
 
   if (ready && user && !starting) return <Navigate to="/documents" replace />
 
@@ -169,7 +170,7 @@ export default function Landing() {
             <div className="mt-8 flex flex-col gap-3 sm:flex-row">
               <button type="button" onClick={tryIt} disabled={starting} className="btn-primary min-h-[48px] px-6 text-base">
                 {starting && <Loader2 size={18} className="animate-spin" />}
-                {starting ? 'Starting a guest session' : 'Try it now'}
+                {starting ? startLabel : 'Try it now'}
               </button>
               <Link to="/signup" className="btn-secondary min-h-[48px] px-6 text-base">Create an account</Link>
             </div>
@@ -220,7 +221,7 @@ export default function Landing() {
               <p className="mt-2 text-muted">Or use a built-in sample. Export to Word, PDF or plain text.</p>
             </div>
             <button type="button" onClick={tryIt} disabled={starting} className="btn-primary min-h-[48px] px-6 text-base">
-              {starting && <Loader2 size={18} className="animate-spin" />}Try it now
+              {starting && <Loader2 size={18} className="animate-spin" />}{starting ? startLabel : 'Try it now'}
             </button>
           </div>
         </section>
