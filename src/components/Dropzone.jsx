@@ -6,7 +6,8 @@ const ACCEPT = '.jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf'
 
 export function validateFile(file, maxMb = 15) {
   const name = file.name.toLowerCase()
-  if (!/\.(jpe?g|png|pdf)$/.test(name)) return 'Choose a JPG, PNG or PDF file.'
+  const knownType = ['image/jpeg', 'image/png', 'application/pdf'].includes(file.type)
+  if (!knownType && !/\.(jpe?g|png|pdf)$/.test(name)) return 'Choose a JPG, PNG or PDF file.'
   if (file.size > maxMb * 1024 * 1024) return `This file is ${formatBytes(file.size)}. The limit is ${maxMb} MB.`
   return ''
 }

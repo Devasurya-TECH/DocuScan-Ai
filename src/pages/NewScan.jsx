@@ -6,6 +6,7 @@ import LanguagePicker from '../components/LanguagePicker'
 import ProgressSteps from '../components/ProgressSteps'
 import { errorMessage } from '../lib/api'
 import { getConfig, pollUntilDone, uploadDocument } from '../lib/documents'
+import { prepareImage } from '../lib/prepareImage'
 import { serverIsReady, useServerStatus, whenServerReady } from '../lib/server'
 
 const SAMPLES = [
@@ -29,12 +30,18 @@ export default function NewScan() {
   useEffect(() => { getConfig().then(setConfig).catch(() => {}) }, [])
   useEffect(() => () => poller.current?.stop(), [])
 
-  const choose = (candidate) => {
+  const [preparing, setPreparing] = useState(false)
+
+  const choose = async (candidate) => {
     setError('')
     if (!candidate) { setFile(null); return }
-    const problem = validateFile(candidate, config.max_upload_mb)
+    setPreparing(true)
+    // Large phone photos are shrunk on the phone first, so they upload quickly on mobile data.
+    const ready = await prepareImage(candidate)
+    setPreparing(false)
+    const problem = validateFile(ready, config.max_upload_mb)
     if (problem) { setError(problem); return }
-    setFile(candidate)
+    setFile(ready)
   }
 
   const pickSample = async (sample) => {
@@ -79,7 +86,8 @@ export default function NewScan() {
 
       <div className="mt-6 grid gap-8 sm:mt-8 lg:grid-cols-[1.4fr_1fr]">
         <div>
-          <Dropzone file={file} onFile={choose} maxMb={config.max_upload_mb} disabled={busy} />
+          <Dropzone file={file} onFile={choose} maxMb={config.max_upload_mb} disabled={busy || preparing} />
+          {preparing && <p className="mt-3 flex items-center gap-2 text-sm text-muted" role="status"><Loader2 size={15} className="animate-spin" />Preparing the photo</p>}
           {!file && (
             <div className="mt-4 text-sm">
               <span className="text-muted">No document handy? Try a sample:</span>
@@ -126,7 +134,7 @@ export default function NewScan() {
                   </div>
                 </div>
               )}
-              <button type="button" className="btn-primary min-h-[50px] w-full text-base" onClick={start} disabled={!file || busy}>
+              <button type="button" className="btn-primary min-h-[50px] w-full text-base" onClick={start} disabled={!file || busy || preparing}>
                 {busy && <Loader2 size={18} className="animate-spin" />}Extract text
               </button>
             </>

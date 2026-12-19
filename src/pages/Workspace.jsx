@@ -52,19 +52,24 @@ function useClickAway(onAway) {
   return ref
 }
 
-function Menu({ label, icon, children, align = 'right', buttonClass = 'btn-secondary' }) {
+function Menu({ label, icon, children, align = 'right', buttonClass = 'btn-secondary', className = '' }) {
   const [open, setOpen] = useState(false)
-  const ref = useClickAway(useCallback(() => setOpen(false), []))
+  const close = useCallback(() => setOpen(false), [])
+  const ref = useClickAway(close)
   return (
-    <div ref={ref} className="relative" onKeyDown={(event) => event.key === 'Escape' && setOpen(false)}>
-      <button type="button" className={buttonClass} aria-expanded={open} aria-haspopup="menu" aria-label={label || "More actions"} onClick={() => setOpen(!open)}>
+    <div ref={ref} className={`relative ${className}`} onKeyDown={(event) => event.key === 'Escape' && close()}>
+      <button type="button" className={`${buttonClass} w-full`} aria-expanded={open} aria-haspopup="menu" aria-label={label || 'More actions'} onClick={() => setOpen(!open)}>
         {icon}{label}{label && <ChevronDown size={15} />}
       </button>
       {open && (
-        <div role="menu" className={`absolute z-20 mt-2 w-72 rounded-sm border border-line bg-surface p-1.5 shadow-xl shadow-black/10 ${align === 'right' ? 'right-0' : 'left-0'}`}
-          onClick={() => setOpen(false)}>
-          {children}
-        </div>
+        <>
+          {/* Phones: the menu opens as a sheet above the tab bar, so it can never run off the screen. */}
+          <div className="fixed inset-0 z-40 bg-ink/30 sm:hidden" aria-hidden="true" onClick={close} />
+          <div role="menu" onClick={close}
+            className={`fixed inset-x-3 bottom-24 z-50 rounded-sm border border-line bg-surface p-1.5 shadow-xl shadow-black/20 sm:absolute sm:inset-x-auto sm:bottom-auto sm:z-20 sm:mt-2 sm:w-72 ${align === 'right' ? 'sm:right-0' : 'sm:left-0'}`}>
+            {children}
+          </div>
+        </>
       )}
     </div>
   )
@@ -503,14 +508,14 @@ export default function Workspace() {
             </div>
           ))}
         </div>
-        <div className="flex items-center gap-2 lg:flex-col lg:items-stretch lg:justify-center">
+        <div className="flex w-full items-center gap-2 lg:w-auto lg:flex-col lg:items-stretch lg:justify-center">
           {doc.status === 'completed' && (
-            <Menu label={exporting ? `Preparing ${exporting}` : 'Export'} icon={exporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} buttonClass="btn-primary min-h-[44px] flex-1 lg:w-40">
+            <Menu label={exporting ? `Preparing ${exporting}` : 'Export'} icon={exporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} buttonClass="btn-primary min-h-[44px] lg:w-40" className="flex-1 lg:flex-none">
               {EXPORTS.map((option) => <MenuItem key={option.label} title={option.label} note={option.note} onClick={() => runExport(option)} disabled={Boolean(exporting)} />)}
             </Menu>
           )}
           <Menu icon={<MoreHorizontal size={16} />} buttonClass="btn-secondary min-h-[44px] px-3 lg:w-40" label="">
-            <MenuItem title="Read again" note="Run OCR again with the languages chosen below" onClick={runReprocess} disabled={busy} />
+            <MenuItem title="Read again" note="Run OCR on the page again" onClick={runReprocess} disabled={busy} />
             <MenuItem title="Delete document" danger onClick={remove} />
           </Menu>
         </div>

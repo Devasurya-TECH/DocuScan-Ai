@@ -18,7 +18,7 @@ export async function uploadDocument(file, languages, onProgress) {
   form.append('file', file)
   form.append('languages', languages)
   const { data } = await api.post('/documents/upload/', form, {
-    timeout: 120000,
+    timeout: 5 * 60 * 1000, // slow mobile connections
     onUploadProgress: (event) => event.total && onProgress?.(Math.round((event.loaded / event.total) * 100)),
   })
   return data
