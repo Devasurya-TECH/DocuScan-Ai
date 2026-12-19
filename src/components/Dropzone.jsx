@@ -14,7 +14,6 @@ export function validateFile(file, maxMb = 15) {
 
 export default function Dropzone({ file, onFile, maxMb, disabled }) {
   const input = useRef(null)
-  const camera = useRef(null)
   const [over, setOver] = useState(false)
   const [preview, setPreview] = useState('')
 
@@ -60,11 +59,8 @@ export default function Dropzone({ file, onFile, maxMb, disabled }) {
         <p className="mt-1 text-sm text-muted">JPG, PNG or PDF up to {maxMb} MB. PDFs can have several pages.</p>
         <div className="mt-6 flex flex-wrap justify-center gap-2">
           <button type="button" className="btn-secondary" onClick={() => input.current?.click()} disabled={disabled}>Choose a file</button>
-          <button type="button" className="btn-secondary sm:hidden" onClick={() => camera.current?.click()} disabled={disabled}>Take a photo</button>
         </div>
         <input ref={input} type="file" accept={ACCEPT} className="sr-only" tabIndex={-1}
-          onChange={(event) => { take(event.target.files?.[0]); event.target.value = '' }} />
-        <input ref={camera} type="file" accept="image/*" capture="environment" className="sr-only" tabIndex={-1}
           onChange={(event) => { take(event.target.files?.[0]); event.target.value = '' }} />
       </div>
     </div>
